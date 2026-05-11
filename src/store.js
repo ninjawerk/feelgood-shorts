@@ -15,7 +15,12 @@ async function readAll() {
 
 async function writeAll(workflows) {
   await fs.mkdir(path.dirname(STORE_PATH), { recursive: true });
-  await fs.writeFile(STORE_PATH, JSON.stringify(workflows, null, 2));
+  // Atomic write: stage to a sibling tmp file and rename. Reads on POSIX always
+  // see either the old complete file or the new complete file, never a
+  // truncated one.
+  const tmp = `${STORE_PATH}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(workflows, null, 2));
+  await fs.rename(tmp, STORE_PATH);
 }
 
 let writeQueue = Promise.resolve();

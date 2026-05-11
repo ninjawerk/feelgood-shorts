@@ -1,0 +1,212 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { api } from './api.js';
+import { viewFromUrl, urlForView } from './route.js';
+import Sidebar from './components/Sidebar.jsx';
+import WorkflowListPage from './components/WorkflowListPage.jsx';
+import WorkflowDetailPage from './components/WorkflowDetailPage.jsx';
+import SettingsPage from './components/SettingsPage.jsx';
+import NewWorkflowDialog from './components/NewWorkflowDialog.jsx';
+
+const ACTIVE_PROFILE_KEY = 'fgs.activeProfileId';
+
+function bucketOf(w) {
+  if (w.youtube?.status === 'uploaded') return 'uploaded';
+  if (w.status === 'rendering' || w.status === 'done') return 'approved';
+  if (w.status === 'failed') return 'failed';
+  return 'new';
+}
+
+export default function App() {
+  const [workflows, setWorkflows] = useState([]);
+  const [profiles, setProfiles] = useState([]);
+  const [activeProfileId, setActiveProfileIdState] = useState(
+    () => localStorage.getItem(ACTIVE_PROFILE_KEY) || null
+  );
+  const [view, setViewState] = useState(() => viewFromUrl(window.location.pathname));
+  const [newDialogOpen, setNewDialogOpen] = useState(false);
+
+  const setActiveProfileId = useCallback((id) => {
+    setActiveProfileIdState(id);
+    if (id) localStorage.setItem(ACTIVE_PROFILE_KEY, id);
+    else localStorage.removeItem(ACTIVE_PROFILE_KEY);
+  }, []);
+
+  const navigate = useCallback((next) => {
+    setViewState((prev) => {
+      const merged = { ...prev, ...next };
+      const url = urlForView(merged);
+      if (url !== window.location.pathname + window.location.search) {
+        window.history.pushState(null, '', url);
+      }
+      return merged;
+    });
+  }, []);
+
+  // Sync view state when the user uses the browser back/forward buttons.
+  useEffect(() => {
+    const onPopState = () => setViewState(viewFromUrl(window.location.pathname));
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  // First load on '/': replace history entry so back doesn't bounce here.
+  useEffect(() => {
+    if (window.location.pathname === '/') {
+      window.history.replaceState(null, '', urlForView(view));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [ws, ps] = await Promise.all([api.listWorkflows(), api.listProfiles()]);
+      setWorkflows(ws);
+      setProfiles(ps);
+    } catch (err) {
+      console.error('refresh failed', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    refresh();
+    const i = setInterval(refresh, 3000);
+    return () => clearInterval(i);
+  }, [refresh]);
+
+  // Keep activeProfileId valid as profiles change.
+  useEffect(() => {
+    if (profiles.length === 0) {
+      if (activeProfileId) setActiveProfileId(null);
+      return;
+    }
+    if (!activeProfileId || !profiles.some((p) => p.id === activeProfileId)) {
+      setActiveProfileId(profiles[0].id);
+    }
+  }, [profiles, activeProfileId, setActiveProfileId]);
+
+  // After OAuth callback: auto-select the just-connected profile.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const connectedTitle = params.get('connected');
+    if (!connectedTitle || profiles.length === 0) return;
+    const p = profiles.find((p) => p.channelTitle === connectedTitle);
+    if (p) {
+      setActiveProfileId(p.id);
+      const target = params.get('new') === '1' ? '/settings' : '/workflows';
+      window.history.replaceState(null, '', target);
+      setViewState(viewFromUrl(target));
+    } else {
+      window.history.replaceState(null, '', '/workflows');
+    }
+  }, [profiles, setActiveProfileId]);
+
+  const activeProfile = useMemo(
+    () => profiles.find((p) => p.id === activeProfileId) || null,
+    [profiles, activeProfileId]
+  );
+
+  const visibleWorkflows = useMemo(
+    () => (activeProfile ? workflows.filter((w) => w.profileId === activeProfile.id) : []),
+    [workflows, activeProfile]
+  );
+
+  const failedCount = useMemo(
+    () => visibleWorkflows.filter((w) => w.status === 'failed').length,
+    [visibleWorkflows]
+  );
+
+  const selectedWorkflow = useMemo(() => {
+    if (!view.workflowId) return null;
+    return workflows.find((w) => w.id === view.workflowId) || null;
+  }, [workflows, view.workflowId]);
+
+  const openWorkflow = (id) => {
+    navigate({ page: 'detail', workflowId: id });
+  };
+
+  const backToList = () => {
+    navigate({ page: 'workflows', workflowId: null });
+  };
+
+  const onSelectProfile = (id) => {
+    setActiveProfileId(id);
+    navigate({ page: 'workflows', workflowId: null });
+  };
+
+  const onCreate = async ({ prompt, sourceMode }) => {
+    if (!activeProfile) return;
+    const w = await api.createWorkflow({ profileId: activeProfile.id, prompt, sourceMode });
+    setNewDialogOpen(false);
+    refresh();
+    openWorkflow(w.id);
+  };
+
+  const renderPage = () => {
+    if (!activeProfile) {
+      return (
+        <div className="page-empty">
+          <h2>No channel selected</h2>
+          <p>
+            {profiles.length === 0
+              ? 'Click ＋ Connect account in the sidebar to get started.'
+              : 'Pick a channel from the sidebar.'}
+          </p>
+        </div>
+      );
+    }
+    if (view.page === 'settings') {
+      return (
+        <SettingsPage
+          profile={activeProfile}
+          onChange={refresh}
+          onDisconnected={() => {
+            setActiveProfileId(null);
+            navigate({ page: 'workflows' });
+            refresh();
+          }}
+        />
+      );
+    }
+    if (view.page === 'detail') {
+      return (
+        <WorkflowDetailPage
+          workflow={selectedWorkflow}
+          profiles={profiles}
+          onBack={backToList}
+          onChange={refresh}
+        />
+      );
+    }
+    // 'workflows' is the default
+    return (
+      <WorkflowListPage
+        workflows={visibleWorkflows}
+        activeProfile={activeProfile}
+        onOpen={openWorkflow}
+        onNew={() => setNewDialogOpen(true)}
+      />
+    );
+  };
+
+  return (
+    <div className="app-layout">
+      <Sidebar
+        profiles={profiles}
+        activeProfileId={activeProfileId}
+        view={view}
+        workflowCount={visibleWorkflows.length}
+        failedCount={failedCount}
+        onSelectProfile={onSelectProfile}
+        onNavigate={navigate}
+      />
+      <main className="main-content">{renderPage()}</main>
+
+      <NewWorkflowDialog
+        open={newDialogOpen}
+        profile={activeProfile}
+        onClose={() => setNewDialogOpen(false)}
+        onSubmit={onCreate}
+      />
+    </div>
+  );
+}
