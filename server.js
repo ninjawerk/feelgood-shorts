@@ -41,6 +41,40 @@ const VOICE_LIBRARY = {
     { id: 'Daniel', label: 'Daniel — British male' },
     { id: 'Moira', label: 'Moira — Irish female' },
   ],
+  // Microsoft neural voices via edge-tts (free, no API key). Only voices
+  // currently published by Microsoft are listed — Davis/Tony/Sara/William
+  // single-language used to exist but have been retired or renamed.
+  // Verify with `python3 -m edge_tts --list-voices` if adding more.
+  edge: [
+    // 🇺🇸 American male
+    { id: 'en-US-GuyNeural', label: '🇺🇸 Guy — passionate storyteller, male' },
+    { id: 'en-US-ChristopherNeural', label: '🇺🇸 Christopher — authoritative, male' },
+    { id: 'en-US-AndrewNeural', label: '🇺🇸 Andrew — warm, confident, male' },
+    { id: 'en-US-BrianNeural', label: '🇺🇸 Brian — approachable, sincere, male' },
+    { id: 'en-US-EricNeural', label: '🇺🇸 Eric — rational, male' },
+    { id: 'en-US-SteffanNeural', label: '🇺🇸 Steffan — rational, male' },
+    { id: 'en-US-RogerNeural', label: '🇺🇸 Roger — lively, male' },
+    // 🇺🇸 American female
+    { id: 'en-US-AriaNeural', label: '🇺🇸 Aria — positive, confident, female' },
+    { id: 'en-US-JennyNeural', label: '🇺🇸 Jenny — friendly narrator, female' },
+    { id: 'en-US-EmmaNeural', label: '🇺🇸 Emma — cheerful, clear, female' },
+    { id: 'en-US-AvaNeural', label: '🇺🇸 Ava — expressive, caring, female' },
+    { id: 'en-US-MichelleNeural', label: '🇺🇸 Michelle — friendly, pleasant, female' },
+    // 🇬🇧 British
+    { id: 'en-GB-RyanNeural', label: '🇬🇧 Ryan — audiobook tone, male' },
+    { id: 'en-GB-ThomasNeural', label: '🇬🇧 Thomas — classic narrator, male' },
+    { id: 'en-GB-SoniaNeural', label: '🇬🇧 Sonia — formal British, female' },
+    { id: 'en-GB-LibbyNeural', label: '🇬🇧 Libby — warm British, female' },
+    // 🇦🇺 Australian
+    { id: 'en-AU-WilliamMultilingualNeural', label: '🇦🇺 William — Australian, male' },
+    { id: 'en-AU-NatashaNeural', label: '🇦🇺 Natasha — Australian, female' },
+    // 🇮🇪 Irish
+    { id: 'en-IE-ConnorNeural', label: '🇮🇪 Connor — Irish, male' },
+    { id: 'en-IE-EmilyNeural', label: '🇮🇪 Emily — Irish, female' },
+    // 🇮🇳 Indian English (good for India-targeted growth)
+    { id: 'en-IN-PrabhatNeural', label: '🇮🇳 Prabhat — Indian English, male' },
+    { id: 'en-IN-NeerjaExpressiveNeural', label: '🇮🇳 Neerja Expressive — Indian English, female' },
+  ],
 };
 import {
   createWorkflow,
@@ -224,8 +258,101 @@ app.post('/api/workflows/:id/regenerate-assets', async (req, res) => {
   }
 });
 
-app.get('/api/tts/voices', (_req, res) => {
-  res.json({ provider: getTtsProvider(), voices: VOICE_LIBRARY[getTtsProvider()] || [] });
+// Cache the dynamically-listed edge-tts voices for 1 hour. The
+// catalogue rarely changes but we don't want to re-shell out on every
+// request — a single list-voices call takes ~1-2s.
+const EDGE_VOICE_CACHE = { fetchedAt: 0, voices: null };
+const EDGE_VOICE_TTL_MS = 60 * 60 * 1000;
+
+const FLAG_BY_LOCALE = {
+  'en-US': '🇺🇸', 'en-GB': '🇬🇧', 'en-AU': '🇦🇺', 'en-CA': '🇨🇦',
+  'en-IE': '🇮🇪', 'en-IN': '🇮🇳', 'en-NZ': '🇳🇿', 'en-ZA': '🇿🇦',
+  'en-PH': '🇵🇭', 'en-SG': '🇸🇬', 'en-HK': '🇭🇰', 'en-NG': '🇳🇬',
+  'en-KE': '🇰🇪', 'en-TZ': '🇹🇿',
+};
+
+function parseEdgeVoiceLine(line) {
+  // edge-tts --list-voices output is whitespace-aligned columns:
+  //   en-US-GuyNeural   Male   News, Novel   Passion
+  const m = line.match(/^(\S+)\s+(Male|Female)\s+(.+?)\s\s+(.+)$/);
+  if (!m) return null;
+  const [, id, gender, categories, personalities] = m;
+  return {
+    id,
+    gender,
+    categories: categories.trim(),
+    personalities: personalities.trim(),
+  };
+}
+
+async function listEdgeVoices() {
+  const now = Date.now();
+  if (EDGE_VOICE_CACHE.voices && now - EDGE_VOICE_CACHE.fetchedAt < EDGE_VOICE_TTL_MS) {
+    return EDGE_VOICE_CACHE.voices;
+  }
+  const { spawn } = await import('node:child_process');
+  const stdout = await new Promise((resolve, reject) => {
+    const p = spawn('python3', ['-m', 'edge_tts', '--list-voices']);
+    let out = '';
+    let err = '';
+    p.stdout.on('data', (d) => (out += d.toString()));
+    p.stderr.on('data', (d) => (err += d.toString()));
+    p.on('error', reject);
+    p.on('close', (code) => {
+      if (code === 0) resolve(out);
+      else reject(new Error(`edge-tts list-voices ${code}: ${err.slice(-200)}`));
+    });
+  });
+  const lines = stdout.split('\n').filter(Boolean).slice(1); // skip header
+  const voices = [];
+  for (const line of lines) {
+    const parsed = parseEdgeVoiceLine(line);
+    if (!parsed) continue;
+    // Friendly name: extract the human bit from "en-US-GuyNeural" → "Guy"
+    const nameMatch = parsed.id.match(/-([A-Za-z]+?)(Multilingual)?Neural$/);
+    const friendly = nameMatch ? nameMatch[1] : parsed.id;
+    const locale = parsed.id.split('-').slice(0, 2).join('-');
+    const flag = FLAG_BY_LOCALE[locale] || '🌐';
+    const isEnglish = locale.startsWith('en-');
+    const isMultilingual = parsed.id.includes('Multilingual');
+    voices.push({
+      id: parsed.id,
+      label: `${flag} ${friendly} — ${parsed.personalities}${
+        isMultilingual ? ', multilingual' : ''
+      }, ${parsed.gender.toLowerCase()}`,
+      locale,
+      gender: parsed.gender,
+      english: isEnglish,
+      multilingual: isMultilingual,
+    });
+  }
+  // Sort: English first (alphabetical by locale then name), then everything else.
+  voices.sort((a, b) => {
+    if (a.english !== b.english) return a.english ? -1 : 1;
+    if (a.locale !== b.locale) return a.locale.localeCompare(b.locale);
+    return a.id.localeCompare(b.id);
+  });
+  EDGE_VOICE_CACHE.voices = voices;
+  EDGE_VOICE_CACHE.fetchedAt = now;
+  return voices;
+}
+
+app.get('/api/tts/voices', async (req, res) => {
+  const provider = getTtsProvider();
+  // For 'edge', list voices dynamically so newly-added or renamed voices
+  // are reflected without a code change. ?all=1 returns every language;
+  // default is English-only because that's what 99% of users want.
+  if (provider === 'edge') {
+    try {
+      const all = await listEdgeVoices();
+      const includeAll = String(req.query.all || '') === '1';
+      const filtered = includeAll ? all : all.filter((v) => v.english);
+      return res.json({ provider, voices: filtered, total: all.length });
+    } catch (err) {
+      return res.status(500).json({ provider, voices: [], error: err.message });
+    }
+  }
+  res.json({ provider, voices: VOICE_LIBRARY[provider] || [] });
 });
 
 // Short sample phrase chosen to exercise vowels, sibilants, and a proper
