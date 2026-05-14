@@ -141,6 +141,35 @@ async function speakWithKokoro(text, outMp3Path, opts = {}) {
   await transcodeToMp3(wav, outMp3Path);
 }
 
+/* Edge-TTS — Microsoft neural voices via the unofficial edge-tts CLI.
+   Free, no API key, no GPU. Quality is a clear step above Kokoro for
+   storytelling. Maps mood-driven speed (opts.speed) into edge-tts's
+   --rate flag, and pitch optionally via opts.pitch. */
+async function speakWithEdge(text, outMp3Path, opts = {}) {
+  const voice = opts.voice || process.env.EDGE_VOICE || 'en-US-GuyNeural';
+  // opts.speed is a multiplier (1.0 = natural). edge-tts expects a percent
+  // offset string like "+15%" or "-20%". Clamp to a sane range so the
+  // voice doesn't sound robotic.
+  const speed = Math.max(0.5, Math.min(1.5, Number(opts.speed) || 1.0));
+  const pctOffset = Math.round((speed - 1) * 100);
+  const rate = `${pctOffset >= 0 ? '+' : ''}${pctOffset}%`;
+  // Optional pitch in Hz, e.g. "+5Hz" or "-3Hz". Off by default.
+  const pitchHz = Number.isFinite(opts.pitch) ? Math.round(opts.pitch) : null;
+  const pitch = pitchHz !== null ? `${pitchHz >= 0 ? '+' : ''}${pitchHz}Hz` : null;
+
+  const args = [
+    '-m', 'edge_tts',
+    '--voice', voice,
+    `--rate=${rate}`,
+    '--text', text,
+    '--write-media', outMp3Path,
+  ];
+  if (pitch) args.push(`--pitch=${pitch}`);
+  // Invoke via `python3 -m edge_tts` so it works even when the edge-tts
+  // CLI binary isn't on PATH (typical with `pip install --user`).
+  await run('python3', args);
+}
+
 /* Piper TTS — open-source neural TTS, ~real-time on Mac. */
 async function speakWithPiper(text, outMp3Path, opts = {}) {
   const model = opts.voice || process.env.PIPER_VOICE;
@@ -160,6 +189,7 @@ async function speakWithPiper(text, outMp3Path, opts = {}) {
  *   - 'say'    (default) macOS built-in
  *   - 'piper'  open-source neural TTS, needs piper installed + voice .onnx
  *   - 'kokoro' near-ElevenLabs quality, needs kokoro-onnx python pkg + models
+ *   - 'edge'   Microsoft neural voices via edge-tts (free, no API key)
  */
 export async function speakToMp3(text, outMp3Path, opts = {}) {
   await fs.mkdir(path.dirname(outMp3Path), { recursive: true });
@@ -168,6 +198,8 @@ export async function speakToMp3(text, outMp3Path, opts = {}) {
   const ttsText = applyPronunciations(text);
   const provider = (process.env.TTS_PROVIDER || 'say').toLowerCase();
   switch (provider) {
+    case 'edge':
+      return speakWithEdge(ttsText, outMp3Path, opts);
     case 'kokoro':
       return speakWithKokoro(ttsText, outMp3Path, opts);
     case 'piper':
