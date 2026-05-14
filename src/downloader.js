@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { createWriteStream } from 'node:fs';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import path from 'node:path';
 
 function run(cmd, args) {
@@ -33,6 +36,25 @@ export async function downloadVideo(redditUrl, outPath) {
   ];
   await run('yt-dlp', args);
   return outPath;
+}
+
+/**
+ * Download a direct media URL (e.g. Pexels mp4) straight to disk.
+ */
+export async function downloadDirect(url, outPath) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`download ${res.status}`);
+  await pipeline(Readable.fromWeb(res.body), createWriteStream(outPath));
+  return outPath;
+}
+
+/**
+ * Dispatch by candidate type — Reddit posts go through yt-dlp (separate audio
+ * streams need merging), Pexels gives us a direct mp4 URL.
+ */
+export async function downloadCandidate(candidate, outPath) {
+  if (candidate.type === 'pexels') return downloadDirect(candidate.downloadUrl, outPath);
+  return downloadVideo(candidate.downloadUrl || candidate.url, outPath);
 }
 
 /**

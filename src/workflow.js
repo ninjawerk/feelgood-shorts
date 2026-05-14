@@ -1,13 +1,38 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { pickCandidates } from './scraper.js';
-import { downloadVideo, probe } from './downloader.js';
-import { generateCaptions } from './captioner.js';
-import { makeThumbnail, renderCompilation } from './ffmpeg.js';
+import { gatherCandidates } from './sources/index.js';
+import { downloadCandidate, probe } from './downloader.js';
+import { generateCaptions, derivePexelsQuery } from './captioner.js';
+import { makeThumbnail, renderCompilation, compileStoryFinal, mixSoundEffects } from './ffmpeg.js';
+import { getSfx, sfxFilePath } from './sfx.js';
 import { getWorkflow, listWorkflows, saveWorkflow, updateWorkflow, deleteWorkflow } from './store.js';
+import { uploadShort } from './youtube.js';
+import { listProfiles, getProfile } from './profiles.js';
+import { getUsedSet, markUsed } from './used-urls.js';
+import {
+  prepareStoryScript,
+  generateStoryAssets,
+  regenerateSceneImage,
+  rerenderSceneVideo,
+  rerenderAudio,
+  animateScene,
+  generateSceneVariants,
+  pickSceneVariant,
+  generateAllSceneVariants,
+  renderAllPickedSceneClips,
+  upgradePickedVariants,
+} from './story.js';
+import {
+  rebuildComposedPrompts,
+  rewriteImagePrompts,
+  optimizeSDXLPrompts,
+} from './script-provider.js';
+import { buildComposedPrompt } from './prompt-builder.js';
+import { getCurrentModel } from './sources/drawthings.js';
 
 const CLIPS_PER_WORKFLOW = 5;
+const CANDIDATE_POOL_SIZE = 15;
 const WORKFLOWS_DIR = path.resolve('data/workflows');
 const OUTPUT_DIR = path.resolve('data/output');
 
@@ -17,25 +42,65 @@ async function workflowDir(id) {
   return dir;
 }
 
-export async function createWorkflow() {
+/**
+ * Update the workflow's progress indicator. `progress` is { label, percent }
+ * or `null` to clear. Polled by the UI to drive a per-workflow progress bar.
+ */
+export function setProgress(id, label, percent) {
+  return updateWorkflow(id, (w) => {
+    w.progress = label === null ? null : { label, percent: Math.max(0, Math.min(100, percent)) };
+    return w;
+  });
+}
+
+export async function createWorkflow({ profileId, prompt, manualCandidates, sourceMode } = {}) {
   const id = randomUUID();
+  let resolvedProfileId = profileId;
+  if (!resolvedProfileId) {
+    const profiles = await listProfiles();
+    resolvedProfileId = profiles[0]?.id || null;
+  }
+  const seededCandidates = Array.isArray(manualCandidates) ? manualCandidates : [];
+  let mode = sourceMode;
+  if (!mode) mode = seededCandidates.length > 0 ? 'manual' : 'auto';
+  if (mode === 'story' && !prompt?.trim()) {
+    throw new Error('Story mode needs a prompt — describe the story you want to tell.');
+  }
   const workflow = {
     id,
     createdAt: new Date().toISOString(),
     status: 'scraping',
     error: null,
+    progress: null,
     clips: [],
+    candidates: seededCandidates,
     outputPath: null,
+    outputPathBase: null,
+    soundEffects: [],
+    soundEffectsApplied: false,
+    youtube: null,
+    overrides: {},
+    profileId: resolvedProfileId,
+    prompt: (typeof prompt === 'string' ? prompt : '').slice(0, 1000),
+    rankingTopic: '',
+    sourceMode: mode,
+    storyContext: null,
+    voiceSettings: { voice: null, speed: null },
   };
   await saveWorkflow(workflow);
   // Run async — don't await
   prepareWorkflow(id).catch(async (err) => {
     console.error(`[workflow ${id}] prepare failed:`, err);
-    const w = await getWorkflow(id);
-    if (w) {
-      w.status = 'failed';
-      w.error = err.message;
-      await saveWorkflow(w);
+    try {
+      const w = await getWorkflow(id);
+      if (w) {
+        w.status = 'failed';
+        w.error = err.message;
+        w.progress = null;
+        await saveWorkflow(w);
+      }
+    } catch (inner) {
+      console.error(`[workflow ${id}] could not mark failed:`, inner.message);
     }
   });
   return workflow;
@@ -43,59 +108,260 @@ export async function createWorkflow() {
 
 async function prepareWorkflow(id) {
   const dir = await workflowDir(id);
+  const w = await getWorkflow(id);
+  const profile = w?.profileId ? await getProfile(w.profileId) : null;
+  if (!profile) {
+    throw new Error('Workflow has no profile — connect a YouTube account and pick one.');
+  }
 
-  // Avoid reusing the same Reddit URLs across workflows.
-  const existing = await listWorkflows();
-  const used = new Set();
-  for (const w of existing) for (const c of w.clips || []) used.add(c.url);
+  // Story mode is two-phase: first generate the script (Gemini only) and
+  // stop at 'script-ready' so the user can review/edit. After they approve,
+  // /start-prep triggers the asset (image + TTS + render) phase.
+  if (w.sourceMode === 'story') {
+    if (!w.storyScenes?.length) return prepareStoryScript(id);
+    return generateStoryAssets(id, dir);
+  }
 
-  const candidates = await pickCandidates(CLIPS_PER_WORKFLOW, used);
+  // Manual mode: clip pool was hand-picked at workflow creation, skip scraping.
+  if (w.sourceMode === 'manual' && (w.candidates || []).length > 0) {
+    return prepareFromManualPool(id, w, profile, dir);
+  }
 
-  // Kick off captions in parallel with downloads — captions only need titles.
-  const captionsPromise = generateCaptions(candidates.map((c) => c.title));
+  const baseSources = profile.config?.sources || {};
+  const sources = JSON.parse(JSON.stringify(baseSources));
+
+  // Pexels query resolution priority:
+  //   1. Workflow prompt → Gemini-derived query (overrides everything)
+  //   2. Channel-level pexels.query (if enabled)
+  // A workflow prompt unlocks Pexels even if the channel has it disabled,
+  // so Pexels-only workflows work without touching channel settings first.
+  let pexelsQuery = '';
+  const channelPexelsActive = sources.pexels?.enabled && sources.pexels?.query?.trim();
+  if (channelPexelsActive) pexelsQuery = sources.pexels.query.trim();
+  if (w.prompt) {
+    const derived = await derivePexelsQuery(w.prompt);
+    if (derived) {
+      console.log(`[workflow ${id}] derived Pexels query: "${derived}"`);
+      pexelsQuery = derived;
+    }
+  }
+  sources.pexels = pexelsQuery
+    ? { enabled: true, query: pexelsQuery }
+    : { enabled: false, query: '' };
+
+  const hasReddit = (sources.reddit?.subreddits?.length || 0) > 0;
+  const hasPexels = !!pexelsQuery;
+  if (!hasReddit && !hasPexels) {
+    throw new Error(
+      `No content source. Add subreddits in Settings, set a Pexels query, or provide a workflow prompt.`
+    );
+  }
+
+  // Exclude URLs already used in past workflows (persisted) and any in flight.
+  const used = await getUsedSet();
+  for (const wf of await listWorkflows())
+    for (const c of [...(wf.clips || []), ...(wf.candidates || [])]) {
+      used.add(c.url);
+    }
+
+  await setProgress(id, 'Finding candidate videos…', 5);
+  const pool = await gatherCandidates({
+    sources,
+    excludeUrls: used,
+    count: CANDIDATE_POOL_SIZE,
+  });
+
+  // Persist the candidate pool immediately so the UI can render the swap
+  // picker even before the chosen clips finish downloading.
+  await updateWorkflow(id, (w) => {
+    w.candidates = pool;
+    return w;
+  });
+
+  const chosen = pool.slice(0, CLIPS_PER_WORKFLOW);
+  await setProgress(id, `Downloading 0/${chosen.length} clips…`, 15);
+
+  // Combine channel-level prompt with this workflow's one-off prompt.
+  const context = [profile.config?.prompt, w.prompt].filter(Boolean).join('\n\n').trim();
+  const captionsPromise = generateCaptions(chosen.map((c) => c.title), context);
+
+  let done = 0;
+  await Promise.all(
+    chosen.map(async (c, i) => {
+      await downloadAndAttachClip({ workflowId: id, dir, candidate: c, slotIndex: i });
+      done++;
+      await setProgress(
+        id,
+        `Downloading ${done}/${chosen.length} clips…`,
+        15 + (done / chosen.length) * 75
+      );
+    })
+  );
+  await setProgress(id, 'Generating captions…', 92);
+
+  const captions = await captionsPromise;
+  await updateWorkflow(id, (w) => {
+    w.clips = w.clips.map((c) => ({ ...c, caption: captions[c.index] || c.caption }));
+    w.status = 'ready';
+    w.progress = null;
+    return w;
+  });
+}
+
+async function prepareFromManualPool(id, w, profile, dir) {
+  const used = await getUsedSet();
+  for (const wf of await listWorkflows())
+    if (wf.id !== id)
+      for (const c of [...(wf.clips || []), ...(wf.candidates || [])]) used.add(c.url);
+
+  const pool = (w.candidates || []).filter((c) => !used.has(c.url));
+  if (pool.length < CLIPS_PER_WORKFLOW) {
+    throw new Error(
+      `Need ${CLIPS_PER_WORKFLOW} unused clips — only ${pool.length} available after dedup.`
+    );
+  }
+
+  await updateWorkflow(id, (w) => {
+    w.candidates = pool;
+    return w;
+  });
+
+  const chosen = pool.slice(0, CLIPS_PER_WORKFLOW);
+  const context = [profile.config?.prompt, w.prompt].filter(Boolean).join('\n\n').trim();
+  const captionsPromise = generateCaptions(chosen.map((c) => c.title), context);
 
   await Promise.all(
-    candidates.map(async (c, i) => {
-      const videoPath = path.join(dir, `clip-${i}.mp4`);
-      const thumbPath = path.join(dir, `thumb-${i}.jpg`);
-      await downloadVideo(c.url, videoPath);
-      const info = await probe(videoPath);
-      await makeThumbnail(videoPath, thumbPath);
-      const clip = {
-        index: i,
-        url: c.url,
-        title: c.title,
-        subreddit: c.subreddit,
-        author: c.author,
-        score: c.score,
-        duration: info.duration,
-        hasAudio: info.hasAudio,
-        caption: c.title.slice(0, 60),
-        videoPath,
-        thumbPath,
-      };
-      // Persist as soon as this clip is ready so the UI shows it.
-      await updateWorkflow(id, (w) => {
-        w.clips = [...w.clips.filter((x) => x.index !== i), clip].sort(
-          (a, b) => a.index - b.index
-        );
-        return w;
-      });
-    })
+    chosen.map((c, i) => downloadAndAttachClip({ workflowId: id, dir, candidate: c, slotIndex: i }))
   );
 
   const captions = await captionsPromise;
   await updateWorkflow(id, (w) => {
     w.clips = w.clips.map((c) => ({ ...c, caption: captions[c.index] || c.caption }));
     w.status = 'ready';
+    w.progress = null;
     return w;
   });
+}
+
+async function downloadAndAttachClip({ workflowId, dir, candidate, slotIndex }) {
+  const videoPath = path.join(dir, `clip-${slotIndex}.mp4`);
+  const thumbPath = path.join(dir, `thumb-${slotIndex}.jpg`);
+  await downloadCandidate(candidate, videoPath);
+  const info = await probe(videoPath);
+  await makeThumbnail(videoPath, thumbPath);
+  await markUsed({
+    url: candidate.url,
+    title: candidate.title,
+    subreddit: candidate.subreddit,
+    workflowId,
+  });
+  const clip = {
+    index: slotIndex,
+    type: candidate.type,
+    url: candidate.url,
+    downloadUrl: candidate.downloadUrl,
+    title: candidate.title,
+    subreddit: candidate.subreddit,
+    author: candidate.author,
+    score: candidate.score,
+    duration: info.duration,
+    hasAudio: info.hasAudio,
+    caption: candidate.title.slice(0, 60),
+    videoPath,
+    thumbPath,
+    previewUrl: candidate.previewUrl,
+  };
+  await updateWorkflow(workflowId, (w) => {
+    w.clips = [...w.clips.filter((x) => x.index !== slotIndex), clip].sort(
+      (a, b) => a.index - b.index
+    );
+    return w;
+  });
+  return clip;
+}
+
+/**
+ * Reorder the 5 clip slots. `newOrder[newIndex] = oldIndex`. Renames the
+ * underlying mp4/jpg files atomically via a two-phase tmp rename so the slots
+ * line up with their new positions on disk.
+ */
+export async function reorderClips(workflowId, newOrder) {
+  const w = await getWorkflow(workflowId);
+  if (!w) throw new Error('workflow not found');
+  if (w.status !== 'ready') throw new Error('clips are locked once rendering starts');
+  if (!Array.isArray(newOrder) || newOrder.length !== w.clips.length) {
+    throw new Error('newOrder length must match clip count');
+  }
+  if (new Set(newOrder).size !== newOrder.length) {
+    throw new Error('newOrder has duplicate slots');
+  }
+  for (const oldIdx of newOrder) {
+    if (!w.clips.some((c) => c.index === oldIdx)) throw new Error(`unknown slot ${oldIdx}`);
+  }
+
+  const dir = await workflowDir(workflowId);
+  const tmp = (idx, ext) => path.join(dir, `clip-${idx}.reorder${ext}`);
+  const finalP = (idx, ext) =>
+    ext === '.mp4'
+      ? path.join(dir, `clip-${idx}.mp4`)
+      : path.join(dir, `thumb-${idx}.jpg`);
+
+  // Stage every clip's files to a unique tmp name.
+  for (const c of w.clips) {
+    await fs.rename(path.join(dir, `clip-${c.index}.mp4`), tmp(c.index, '.mp4'));
+    await fs.rename(path.join(dir, `thumb-${c.index}.jpg`), tmp(c.index, '.jpg'));
+  }
+
+  // Move tmp files to their new slot positions.
+  const newClips = [];
+  for (let newIdx = 0; newIdx < newOrder.length; newIdx++) {
+    const oldIdx = newOrder[newIdx];
+    const oldClip = w.clips.find((c) => c.index === oldIdx);
+    const newVideoPath = finalP(newIdx, '.mp4');
+    const newThumbPath = finalP(newIdx, '.jpg');
+    await fs.rename(tmp(oldIdx, '.mp4'), newVideoPath);
+    await fs.rename(tmp(oldIdx, '.jpg'), newThumbPath);
+    newClips.push({
+      ...oldClip,
+      index: newIdx,
+      videoPath: newVideoPath,
+      thumbPath: newThumbPath,
+    });
+  }
+
+  return updateWorkflow(workflowId, (w) => {
+    w.clips = newClips;
+    return w;
+  });
+}
+
+export async function swapClip(workflowId, slotIndex, candidateUrl) {
+  const w = await getWorkflow(workflowId);
+  if (!w) throw new Error('workflow not found');
+  if (w.status !== 'ready') throw new Error('clips are locked once rendering starts');
+  const candidate = (w.candidates || []).find((c) => c.url === candidateUrl);
+  if (!candidate) throw new Error('candidate not in pool');
+  if ((w.clips || []).some((c) => c.url === candidateUrl)) {
+    throw new Error('candidate is already in another slot');
+  }
+  const dir = await workflowDir(workflowId);
+  // The downloaded file replaces clip-{slotIndex}.mp4 in place, so we don't
+  // need to clean up the old file separately.
+  const updated = await downloadAndAttachClip({
+    workflowId,
+    dir,
+    candidate,
+    slotIndex,
+  });
+  return updated;
 }
 
 export async function approveWorkflow(id) {
   const w = await getWorkflow(id);
   if (!w) throw new Error('not found');
-  if (w.status !== 'ready') throw new Error(`status is ${w.status}`);
+  if (w.status !== 'ready' && w.status !== 'variants-ready') {
+    throw new Error(`status is ${w.status}`);
+  }
   w.status = 'rendering';
   await saveWorkflow(w);
 
@@ -116,12 +382,1153 @@ async function renderWorkflow(id) {
   const w = await getWorkflow(id);
   const dir = await workflowDir(id);
   await fs.mkdir(OUTPUT_DIR, { recursive: true });
-  const outPath = path.join(OUTPUT_DIR, `${id}.mp4`);
-  await renderCompilation({ workflowDir: dir, clips: w.clips, outputPath: outPath });
+  const basePath = path.join(OUTPUT_DIR, `${id}-base.mp4`);
+  const finalPath = path.join(OUTPUT_DIR, `${id}.mp4`);
+
+  // Ranking format precedence: workflow-level rankingTopic wins; otherwise fall
+  // back to the channel's rankingFormat.topic (if enabled). Only Reddit-only
+  // workflows ever use the ranking layout — mixed/Pexels keep bottom captions.
+  const profile = w.profileId ? await getProfile(w.profileId) : null;
+  const allReddit = (w.clips || []).every((c) => (c.type || 'reddit') === 'reddit');
+  const rf = profile?.config?.rankingFormat;
+  const channelTopic = rf?.enabled && rf?.topic?.trim() ? rf.topic.trim() : '';
+  const effectiveTopic = w.rankingTopic?.trim() || channelTopic;
+  const useRanking = allReddit && !!effectiveTopic;
+
+  if (w.sourceMode === 'story') {
+    // Story mode: render silent scene clips lazily here (per pick / re-roll
+    // we only updated scene-N.png — never the clip). renderAllPickedSceneClips
+    // detects stale clips by mtime and renders only what's needed.
+    await renderAllPickedSceneClips(id, dir);
+
+    const wAfterClips = await getWorkflow(id);
+    const sceneAssets = (wAfterClips.clips || [])
+      .filter((c) => c.videoPath)
+      .map((c) => {
+        const scene = wAfterClips.storyScenes?.[c.index] || {};
+        return {
+          index: c.index,
+          videoPath: c.videoPath,
+          audioPath: path.join(dir, `scene-${c.index}.mp3`),
+          narration: scene.narration || c.caption || '',
+        };
+      });
+    await compileStoryFinal({
+      workflowDir: dir,
+      scenes: sceneAssets,
+      outputPath: basePath,
+      onProgress: (label, percent) => setProgress(id, label, percent),
+    });
+  } else {
+    await renderCompilation({
+      workflowDir: dir,
+      clips: w.clips,
+      outputPath: basePath,
+      style: useRanking ? 'ranking' : 'caption',
+      rankingTopic: useRanking ? effectiveTopic : '',
+      skipNormalize: false,
+    });
+  }
+  const sfxList = await resolveSoundEffects(w.soundEffects);
+  await mixSoundEffects({ basePath, sfxList, outputPath: finalPath });
   const fw = await getWorkflow(id);
   fw.status = 'done';
-  fw.outputPath = outPath;
+  fw.progress = null;
+  fw.outputPathBase = basePath;
+  fw.outputPath = finalPath;
+  fw.soundEffectsApplied = true;
+  fw.renderedAt = new Date().toISOString();
+  fw.compiledAt = fw.renderedAt;
   await saveWorkflow(fw);
+}
+
+async function resolveSoundEffects(soundEffects) {
+  const out = [];
+  for (const s of soundEffects || []) {
+    const sfx = await getSfx(s.sfxId);
+    if (!sfx) continue;
+    const filePath = sfxFilePath(sfx.filename);
+    if (!filePath) continue;
+    out.push({
+      filePath,
+      atSeconds: Number(s.atSeconds) || 0,
+      volumeDb: Number(s.volumeDb) || 0,
+    });
+  }
+  return out;
+}
+
+/**
+ * Re-mix the current sound-effects list into the previously-rendered base.
+ * Fast — only re-encodes audio.
+ */
+export async function applySoundEffects(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('workflow not found');
+  if (!w.outputPathBase) throw new Error('workflow has not been rendered yet');
+  const finalPath = path.join(OUTPUT_DIR, `${id}.mp4`);
+  const sfxList = await resolveSoundEffects(w.soundEffects);
+  await mixSoundEffects({ basePath: w.outputPathBase, sfxList, outputPath: finalPath });
+  return updateWorkflow(id, (w) => {
+    w.outputPath = finalPath;
+    w.soundEffectsApplied = true;
+    w.renderedAt = new Date().toISOString();
+    return w;
+  });
+}
+
+function generatedDefaults(workflow) {
+  if (workflow.sourceMode === 'story') return storyDefaults(workflow);
+  return catCompilationDefaults(workflow);
+}
+
+/**
+ * YouTube metadata for story-mode shorts. Title + tags come from the
+ * script (Claude/Gemini emits them), description is a short hook + CTA
+ * + hashtags built from the tags.
+ */
+function storyDefaults(workflow) {
+  const ctx = workflow.storyContext || {};
+  const rawTitle = String(ctx.title || '').trim();
+  // Fallback chain: storyContext.title → first-narration first-sentence →
+  // user prompt first sentence → "Untitled story". Ensure '#shorts'
+  // suffix so YT picks it up as a Short.
+  const baseTitle =
+    rawTitle ||
+    String(workflow.storyScenes?.[0]?.narration || '').split(/[.!?]/)[0].slice(0, 70).trim() ||
+    String(workflow.prompt || '').split(/[.!?]/)[0].slice(0, 70).trim() ||
+    'Untitled story';
+  const title = baseTitle.includes('#shorts') ? baseTitle : `${baseTitle} #shorts`;
+
+  const tags = Array.isArray(ctx.tags) && ctx.tags.length
+    ? ctx.tags.slice(0, 20)
+    : ['shorts', 'story', 'storytime', 'shortstory'];
+  const hashtags = tags.map((t) => '#' + String(t).replace(/^#/, '').replace(/\s+/g, '')).join(' ');
+
+  // Hook = the opening narration line (Claude already writes these to grab
+  // attention in the first 2 seconds).
+  const hook = String(workflow.storyScenes?.[0]?.narration || '').trim();
+  const description = [
+    hook,
+    '',
+    '✨ Save this one for later.',
+    '👍 Like + subscribe for more stories like this.',
+    '',
+    hashtags,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  return { title, description, tags, privacyStatus: 'private' };
+}
+
+function catCompilationDefaults(workflow) {
+  const date = new Date(workflow.createdAt).toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+  });
+  const title = `🐱✨ Feel-Good Cats — ${date} 💕 #shorts`;
+  const credits = workflow.clips
+    .map((c, i) => `${i + 1}. ${c.caption} — ${c.url}`)
+    .join('\n');
+  const hashtags = [
+    '#shorts', '#cats', '#cat', '#catshorts', '#catsofyoutube', '#catlovers',
+    '#catvideos', '#catlife', '#funnycats', '#cutecats', '#kittens', '#kitten',
+    '#cuteanimals', '#animals', '#feelgood', '#wholesome', '#wholesomecats',
+    '#cute', '#funny', '#happiness', '#stressrelief', '#relaxing', '#mood',
+    '#dailycats', '#caturday',
+  ].join(' ');
+  const description = [
+    '🐱✨ 5 wholesome cat moments to brighten your day 💕',
+    '',
+    '🥹 Save this one for when you need a smile.',
+    '👍 Like + subscribe if you love cats!',
+    '',
+    '📌 Original posts (all credit to the creators):',
+    credits,
+    '',
+    hashtags,
+  ].join('\n');
+  const tags = [
+    'shorts', 'cats', 'cat', 'catshorts', 'catsofyoutube', 'catlovers',
+    'catvideos', 'catlife', 'funnycats', 'cutecats', 'kittens', 'kitten',
+    'cuteanimals', 'animals', 'feelgood', 'wholesome', 'cute', 'funny',
+    'happiness', 'stressrelief', 'relaxing', 'caturday',
+  ];
+  return { title, description, tags, privacyStatus: 'private' };
+}
+
+/**
+ * Effective YouTube metadata = generated defaults overlaid with any user
+ * overrides stored on the workflow.
+ */
+export function effectiveMetadata(workflow) {
+  const def = generatedDefaults(workflow);
+  const o = workflow.overrides || {};
+  return {
+    title: o.title ?? def.title,
+    description: o.description ?? def.description,
+    tags: Array.isArray(o.tags) && o.tags.length ? o.tags : def.tags,
+    privacyStatus: o.privacyStatus ?? def.privacyStatus,
+  };
+}
+
+export async function patchWorkflow(id, patch) {
+  return updateWorkflow(id, (w) => {
+    if (Array.isArray(patch.clips)) {
+      for (const cp of patch.clips) {
+        const c = w.clips.find((x) => x.index === cp.index);
+        if (!c) continue;
+        if (typeof cp.caption === 'string') {
+          c.caption = cp.caption.slice(0, 200);
+        }
+      }
+    }
+    if (patch.overrides && typeof patch.overrides === 'object') {
+      const o = (w.overrides = w.overrides || {});
+      const p = patch.overrides;
+      if (typeof p.title === 'string') o.title = p.title.slice(0, 100);
+      if (typeof p.description === 'string') o.description = p.description.slice(0, 5000);
+      if (Array.isArray(p.tags)) o.tags = p.tags.map(String).slice(0, 30);
+      if (['private', 'unlisted', 'public'].includes(p.privacyStatus)) {
+        o.privacyStatus = p.privacyStatus;
+      }
+    }
+    if (typeof patch.profileId === 'string' || patch.profileId === null) {
+      w.profileId = patch.profileId || null;
+    }
+    if (typeof patch.rankingTopic === 'string') {
+      w.rankingTopic = patch.rankingTopic.slice(0, 60).trim();
+    }
+    // User-chosen YouTube thumbnail: the scene index whose scene-N.png
+    // gets uploaded as the custom thumbnail. Defaults to 0 (first scene).
+    // Pass null to clear back to auto-pick.
+    if (
+      typeof patch.thumbnailSceneIdx === 'number' ||
+      patch.thumbnailSceneIdx === null
+    ) {
+      w.thumbnailSceneIdx =
+        patch.thumbnailSceneIdx === null
+          ? null
+          : Math.max(0, Math.floor(patch.thumbnailSceneIdx));
+    }
+    // Track whether cast / settings descriptions actually changed in this
+    // patch. The client always sends storyContext (to avoid dropping
+    // sibling fields), so a bare `patch.storyContext !== undefined` check
+    // would fire on every save. We want a real diff so we can force-rebuild
+    // composedPrompts when cast/setting descriptions move.
+    let castOrSettingsChanged = false;
+    if (patch.storyContext && typeof patch.storyContext === 'object') {
+      const cur = w.storyContext || {};
+      const normCastSetting = (arr) =>
+        Array.isArray(arr)
+          ? arr
+              .filter((x) => x && (x.id || x.name))
+              .map((x) => ({
+                id: String(x.id || x.name).toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 40),
+                name: String(x.name || x.id || '').trim().slice(0, 60),
+                description: String(x.description || '').trim().slice(0, 400),
+              }))
+          : null;
+      const nextCast = normCastSetting(patch.storyContext.cast);
+      const nextSettings = normCastSetting(patch.storyContext.settings);
+      const sameList = (a, b) => JSON.stringify(a || []) === JSON.stringify(b || []);
+      castOrSettingsChanged =
+        (nextCast !== null && !sameList(nextCast, cur.cast)) ||
+        (nextSettings !== null && !sameList(nextSettings, cur.settings));
+      w.storyContext = {
+        title: String(patch.storyContext.title ?? cur.title ?? '').slice(0, 100).trim(),
+        tags: Array.isArray(patch.storyContext.tags)
+          ? patch.storyContext.tags.map(String).slice(0, 20)
+          : Array.isArray(cur.tags)
+            ? cur.tags
+            : [],
+        style: String(patch.storyContext.style ?? cur.style ?? '').slice(0, 400).trim(),
+        character: String(patch.storyContext.character ?? cur.character ?? '').slice(0, 400).trim(),
+        qualityHints: String(patch.storyContext.qualityHints ?? cur.qualityHints ?? '')
+          .slice(0, 300)
+          .trim(),
+        cast: nextCast !== null ? nextCast : (cur.cast || []),
+        settings: nextSettings !== null ? nextSettings : (cur.settings || []),
+      };
+    }
+    if (Array.isArray(patch.storyScenes)) {
+      const prevScenes = w.storyScenes || [];
+      w.storyScenes = patch.storyScenes.map((s, idx) => {
+        const prev = prevScenes[idx] || {};
+        const incomingComposed = String(s.composedPrompt || '').slice(0, 1000).trim();
+        const incomingImagePrompt = String(s.imagePrompt || '').slice(0, 500).trim();
+        // The client now owns the "is this manual?" decision per scene —
+        // it knows whether the user typed in the composedPrompt textarea
+        // vs. just round-tripped the previously-rebuilt value. Server-side
+        // auto-detection was fragile because stale client state would
+        // round-trip as "different" and falsely flag the scene as manual.
+        // Legacy workflows used a global `composedPromptsOptimized` flag —
+        // honour that on first patch so we don't clobber Claude's rewrites.
+        const legacyOptimised = !!w.composedPromptsOptimized;
+        const manual =
+          typeof s.composedPromptManual === 'boolean'
+            ? s.composedPromptManual
+            : !!prev.composedPromptManual || legacyOptimised;
+        return {
+        imagePrompt: incomingImagePrompt,
+        composedPrompt: incomingComposed,
+        composedPromptManual: manual,
+        narration: String(s.narration || '').slice(0, 600).trim(),
+        mood: (() => {
+          const allowed = ['neutral','tender','sad','tense','awe','excited','triumphant','hopeful'];
+          const v = String(s.mood || prev.mood || 'neutral').toLowerCase().trim();
+          return allowed.includes(v) ? v : 'neutral';
+        })(),
+        durationSec: Math.max(2, Math.min(15, Number(s.durationSec) || 5)),
+        cast: Array.isArray(s.cast)
+          ? s.cast
+              .filter((r) => r && (typeof r === 'string' || r.id))
+              .map((r) =>
+                typeof r === 'string'
+                  ? { id: String(r).trim().slice(0, 40) }
+                  : {
+                      id: String(r.id || '').trim().slice(0, 40),
+                      state: r.state ? String(r.state).trim().slice(0, 200) : undefined,
+                    }
+              )
+              .filter((r) => r.id)
+          : [],
+        setting: typeof s.setting === 'string'
+          ? s.setting.trim().slice(0, 40)
+          : (s.setting?.id || ''),
+        // Preserve server-only fields the client doesn't round-trip.
+        imageBuiltFromPrompt:
+          s.imageBuiltFromPrompt || prevScenes[idx]?.imageBuiltFromPrompt || undefined,
+        variants: Array.isArray(s.variants)
+          ? s.variants
+          : prevScenes[idx]?.variants || [],
+        pickedAt: s.pickedAt || prevScenes[idx]?.pickedAt || undefined,
+        pickedVariantIdx:
+          typeof s.pickedVariantIdx === 'number'
+            ? s.pickedVariantIdx
+            : prevScenes[idx]?.pickedVariantIdx ?? undefined,
+        // PRESERVE server-managed image quality marker. Without this every
+        // PATCH (re-narrate, scene edit, etc.) silently wipes the flag and
+        // the Review stage flips already-full scenes back to "needs upgrade".
+        imageQuality:
+          s.imageQuality === 'full' || s.imageQuality === 'preview'
+            ? s.imageQuality
+            : prevScenes[idx]?.imageQuality,
+        };
+      });
+    }
+    if (patch.voiceSettings && typeof patch.voiceSettings === 'object') {
+      w.voiceSettings = w.voiceSettings || { voice: null, speed: null };
+      if (typeof patch.voiceSettings.voice === 'string') {
+        w.voiceSettings.voice = patch.voiceSettings.voice.trim() || null;
+      } else if (patch.voiceSettings.voice === null) {
+        w.voiceSettings.voice = null;
+      }
+      if (typeof patch.voiceSettings.speed === 'number') {
+        w.voiceSettings.speed = Math.max(0.5, Math.min(2.0, patch.voiceSettings.speed));
+      } else if (patch.voiceSettings.speed === null) {
+        w.voiceSettings.speed = null;
+      }
+    }
+    if (Array.isArray(patch.soundEffects)) {
+      w.soundEffects = patch.soundEffects
+        .map((s) => ({
+          sfxId: String(s.sfxId || ''),
+          atSeconds: Math.max(0, Number(s.atSeconds) || 0),
+          volumeDb: Math.max(-30, Math.min(12, Number(s.volumeDb) || 0)),
+        }))
+        .filter((s) => s.sfxId);
+      w.soundEffectsApplied = false;
+    }
+    // After any storyContext or storyScenes edit, deterministically rebuild
+    // every scene's composedPrompt from cast + settings + scene refs. This
+    // means a single edit to a character's description instantly propagates
+    // to every scene referencing them — no manual "rebuild prompts" click.
+    //
+    // EXCEPTION: if the user has run "Rebuild prompts" (Claude-optimized
+    // composedPrompts), we skip the mechanical rebuild here so we don't
+    // clobber the optimized output. The Rebuild button clears this flag
+    // when it runs again; user can also blur the action prompt to mark
+    // dirty if needed.
+    if (
+      !patch.skipRebuildComposed &&
+      (patch.storyContext !== undefined || Array.isArray(patch.storyScenes)) &&
+      Array.isArray(w.storyScenes) &&
+      (w.storyContext?.cast?.length || w.storyContext?.settings?.length)
+    ) {
+      w.storyScenes = w.storyScenes.map((s, idx) => {
+        // Respect manual composedPrompt overrides — when the user has
+        // typed their own SDXL prompt for this scene, the auto-rebuild
+        // would silently overwrite the edit before re-roll could read it.
+        //
+        // EXCEPTION: when the user edits a cast or setting description,
+        // they expect the new wording to propagate to every scene that
+        // references it — even scenes whose composedPrompt was manually
+        // tweaked. Clear the flag and force-rebuild for those.
+        if (s.composedPromptManual && !castOrSettingsChanged) return s;
+        const newPrompt = buildComposedPrompt({ storyContext: w.storyContext, scene: s });
+        // Backfill the "image-built-from" baseline for legacy scenes that
+        // were rolled before this field existed. Assumes the existing image
+        // matches the OLD composedPrompt (true the first time, drifts only
+        // after subsequent edits — which is when we want the ⚠ stale tag to
+        // appear).
+        const hasClip = (w.clips || []).some((c) => c.index === idx);
+        const baseline =
+          s.imageBuiltFromPrompt || (hasClip ? s.composedPrompt : undefined);
+        return {
+          ...s,
+          composedPrompt: newPrompt,
+          // Force-rebuild clears the manual flag too, otherwise the next
+          // patch would skip auto-rebuild and pin to the just-rebuilt value.
+          composedPromptManual: false,
+          imageBuiltFromPrompt: baseline,
+        };
+      });
+    }
+    return w;
+  });
+}
+
+export async function uploadWorkflow(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.status !== 'done' || !w.outputPath) throw new Error('not rendered yet');
+  // Note: re-uploads are allowed. Each call creates a new YouTube video and
+  // overwrites w.youtube with the new result. The previous video (if any)
+  // stays on YouTube — YouTube has no in-place replace API.
+  const priorYoutube = w.youtube || null;
+
+  await updateWorkflow(id, (w) => {
+    w.youtube = { status: 'uploading', previousVideoId: priorYoutube?.videoId || null };
+    return w;
+  });
+
+  let profileId = w.profileId;
+  if (!profileId) {
+    const profiles = await listProfiles();
+    if (profiles.length !== 1) {
+      throw new Error('Pick a YouTube profile for this workflow before uploading');
+    }
+    profileId = profiles[0].id;
+  }
+
+  try {
+    const meta = effectiveMetadata(w);
+    // Resolve the thumbnail path: user-chosen scene image, or first scene
+    // image as a sensible default. null if neither exists (YouTube will
+    // auto-pick a frame, same as before).
+    const dir = await workflowDir(id);
+    const totalScenes = w.storyScenes?.length || 0;
+    let thumbnailPath = null;
+    if (totalScenes > 0) {
+      const idx = Math.max(
+        0,
+        Math.min(totalScenes - 1, Number(w.thumbnailSceneIdx) || 0)
+      );
+      const candidate = path.join(dir, `scene-${idx}.png`);
+      try {
+        await fs.access(candidate);
+        thumbnailPath = candidate;
+      } catch {}
+    }
+    const result = await uploadShort({
+      profileId,
+      filePath: w.outputPath,
+      thumbnailPath,
+      ...meta,
+    });
+    return updateWorkflow(id, (w) => {
+      w.youtube = {
+        status: 'uploaded',
+        ...result,
+        uploadedAt: new Date().toISOString(),
+        title: meta.title,
+        profileId,
+      };
+      return w;
+    });
+  } catch (err) {
+    await updateWorkflow(id, (w) => {
+      w.youtube = { status: 'failed', error: err.message };
+      return w;
+    });
+    throw err;
+  }
+}
+
+/**
+ * Re-run the prepare step on a workflow whose initial preparation failed
+ * (typically because an external dependency wasn't ready — Reddit rate limit,
+ * Draw Things not running, etc.). Clears the existing partial output and
+ * starts over.
+ */
+export async function retryWorkflow(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.status !== 'failed') {
+    throw new Error(`Cannot retry workflow in ${w.status} state`);
+  }
+  await updateWorkflow(id, (w) => {
+    w.status = 'scraping';
+    w.error = null;
+    w.clips = [];
+    w.candidates = w.sourceMode === 'manual' ? w.candidates : [];
+    return w;
+  });
+  prepareWorkflow(id).catch(async (err) => {
+    console.error(`[workflow ${id}] retry failed:`, err);
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      return w;
+    });
+  });
+  return getWorkflow(id);
+}
+
+/**
+ * Re-run the render pipeline on an already-done workflow. Picks up the latest
+ * captions, clip order, ranking topic, and channel settings. Files are
+ * overwritten in place; SFX get re-applied as part of the new render.
+ */
+export async function rerenderWorkflow(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  const okStatuses = ['done', 'ready', 'variants-ready', 'failed'];
+  if (!okStatuses.includes(w.status)) {
+    throw new Error(`workflow is currently ${w.status}; wait for it to finish`);
+  }
+  // Story workflows render clips lazily inside renderWorkflow now, so the
+  // "must have N clips already" check no longer applies. Pexels/Reddit
+  // workflows still need their pre-fetched clips.
+  if (w.sourceMode !== 'story' && (w.clips || []).length < 5) {
+    throw new Error('missing clips');
+  }
+
+  await updateWorkflow(id, (w) => {
+    w.status = 'rendering';
+    w.error = null;
+    return w;
+  });
+
+  renderWorkflow(id).catch(async (err) => {
+    console.error(`[workflow ${id}] re-render failed:`, err);
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+/**
+ * Wipe all per-scene caches (images, narration, scene mp4s, captions) and
+ * re-run the asset generation from the current script + voice settings.
+ * Used after the user edits the script and wants a clean re-roll.
+ */
+export async function regenerateStoryAssets(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('not a story workflow');
+  if (w.status === 'scraping' || w.status === 'rendering') {
+    throw new Error(`workflow is currently ${w.status}; wait for it to finish`);
+  }
+  if (!w.storyScenes?.length) throw new Error('no scenes — generate script first');
+
+  const dir = await workflowDir(id);
+  const entries = await fs.readdir(dir).catch(() => []);
+  for (const f of entries) {
+    if (/^(scene-|clip-|thumb-|caption-|ranking-)/.test(f) || /-w\d+\.txt$/.test(f)) {
+      await fs.rm(path.join(dir, f), { force: true }).catch(() => {});
+    }
+  }
+
+  const wasDone = w.status === 'done';
+  await updateWorkflow(id, (w) => {
+    w.status = 'scraping';
+    w.error = null;
+    w.clips = [];
+    w.soundEffectsApplied = false;
+    return w;
+  });
+
+  (async () => {
+    await generateStoryAssets(id, dir);
+    if (wasDone) {
+      await updateWorkflow(id, (w) => {
+        w.status = 'rendering';
+        return w;
+      });
+      await renderWorkflow(id);
+    }
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] regenerate-assets failed:`, err);
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+/**
+ * Trigger the image + TTS + scene rendering phase for a story workflow whose
+ * script has been generated (and possibly edited). Async — returns immediately.
+ */
+export async function startStoryGeneration(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('not a story workflow');
+  if (w.status !== 'script-ready' && w.status !== 'failed') {
+    throw new Error(`Cannot start generation from status ${w.status}`);
+  }
+  if (!w.storyScenes?.length) throw new Error('no scenes — regenerate script first');
+
+  await updateWorkflow(id, (w) => {
+    w.status = 'scraping';
+    w.error = null;
+    return w;
+  });
+  const dir = await workflowDir(id);
+  generateStoryAssets(id, dir).catch(async (err) => {
+    console.error(`[workflow ${id}] story asset gen failed:`, err);
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+  return getWorkflow(id);
+}
+
+/**
+ * Re-run Gemini to derive fresh composedPrompts from the current style,
+ * character, and per-scene imagePrompt fields. Used when the user has been
+ * editing components and wants the SDXL-optimized prompts refreshed.
+ */
+export async function rebuildStoryPrompts(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('not a story workflow');
+  if (!w.storyScenes?.length) throw new Error('no scenes — generate script first');
+
+  const hasRegistry =
+    (w.storyContext?.cast || []).length > 0 ||
+    (w.storyContext?.settings || []).length > 0;
+
+  if (hasRegistry) {
+    // 1) Rewrite each scene's imagePrompt to follow the entity-reference
+    //    rules (cast by name, "the X" for setting objects, spatial cues).
+    const rewritten = await rewriteImagePrompts({
+      storyContext: w.storyContext,
+      scenes: w.storyScenes,
+    });
+    const scenesWithNewImagePrompts = w.storyScenes.map((s, i) => ({
+      ...s,
+      imagePrompt: rewritten[i] || s.imagePrompt || '',
+    }));
+    // 2) Have Claude generate ONE fully-optimized SDXL prompt per scene
+    //    using the full context. This is much better than the mechanical
+    //    builder — Claude trims verbose cast detail, applies SDXL tag
+    //    conventions, places weight syntax correctly, and stays under
+    //    the SDXL token budget.
+    const optimized = await optimizeSDXLPrompts({
+      storyContext: w.storyContext,
+      scenes: scenesWithNewImagePrompts,
+    });
+    return updateWorkflow(id, (w) => {
+      w.storyScenes = scenesWithNewImagePrompts.map((s, i) => ({
+        ...s,
+        composedPrompt: optimized[i] || s.composedPrompt || '',
+        // Mark each scene's composedPrompt as Claude-optimised so the
+        // per-scene auto-rebuild hook leaves it alone — until the user
+        // later edits imagePrompt for that scene (which clears the flag
+        // and re-enables auto-rebuild for them).
+        composedPromptManual: true,
+      }));
+      return w;
+    });
+  }
+
+  // Legacy path (no cast/settings yet): rewrite composedPrompt directly.
+  const modelName = await getCurrentModel().catch(() => null);
+  const composed = await rebuildComposedPrompts({
+    style: w.storyContext?.style || '',
+    character: w.storyContext?.character || '',
+    scenes: w.storyScenes,
+    modelName,
+  });
+  return updateWorkflow(id, (w) => {
+    w.storyScenes = w.storyScenes.map((s, i) => ({
+      ...s,
+      composedPrompt: composed[i] || s.composedPrompt || '',
+    }));
+    return w;
+  });
+}
+
+/**
+ * Re-roll one story scene's image. Does NOT trigger downstream regeneration
+ * (narration / final compile) — those become "stale" and the UI surfaces a
+ * banner indicating they need re-running explicitly. This keeps single
+ * image rerolls cheap and gives the user control.
+ */
+export async function regenerateStorySceneImage(id, sceneIndex) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('regen only works for story workflows');
+  if (
+    typeof sceneIndex !== 'number' ||
+    sceneIndex < 0 ||
+    sceneIndex >= (w.storyScenes?.length || 0)
+  ) {
+    throw new Error('invalid sceneIndex');
+  }
+
+  const priorStatus = w.status;
+  const isAlreadyBusy = priorStatus === 'scraping' || priorStatus === 'rendering';
+
+  if (!isAlreadyBusy) {
+    await updateWorkflow(id, (w) => {
+      w.status = 'scraping';
+      w.error = null;
+      return w;
+    });
+  }
+
+  (async () => {
+    const dir = await workflowDir(id);
+    await regenerateSceneImage(id, sceneIndex, dir);
+    if (isAlreadyBusy) {
+      // Main flow owns the status; leave it.
+      return;
+    }
+    // Restore whatever status the workflow was in before the regen. If it
+    // was 'done', keep 'done' (the existing output.mp4 stays valid but is
+    // now stale — the UI shows that via imagesUpdatedAt > compiledAt).
+    await updateWorkflow(id, (w) => {
+      w.status =
+        priorStatus === 'done'
+          ? 'done'
+          : priorStatus === 'variants-ready'
+            ? 'variants-ready'
+            : 'ready';
+      w.progress = null;
+      return w;
+    });
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] scene ${sceneIndex} regen failed:`, err);
+    if (isAlreadyBusy) return;
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+/**
+ * Re-render a single scene's mp4 (ffmpeg + parallax only). Cheap — no image
+ * gen, no TTS. Each call gets fresh random parallax motion because
+ * depth_parallax.py randomizes per run.
+ */
+export async function rerenderStorySceneVideo(id, sceneIndex) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+  if (
+    typeof sceneIndex !== 'number' ||
+    sceneIndex < 0 ||
+    sceneIndex >= (w.storyScenes?.length || 0)
+  ) {
+    throw new Error('invalid sceneIndex');
+  }
+
+  const wasDone = w.status === 'done';
+  const isAlreadyBusy = w.status === 'scraping' || w.status === 'rendering';
+
+  if (!isAlreadyBusy) {
+    await updateWorkflow(id, (w) => {
+      w.status = 'rendering';
+      w.error = null;
+      return w;
+    });
+  }
+
+  (async () => {
+    const dir = await workflowDir(id);
+    await rerenderSceneVideo(id, sceneIndex, dir);
+    if (isAlreadyBusy) return;
+    if (wasDone) {
+      await renderWorkflow(id);
+    } else {
+      await updateWorkflow(id, (w) => {
+        w.status = 'ready';
+        w.progress = null;
+        return w;
+      });
+    }
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] scene ${sceneIndex} video re-render failed:`, err);
+    if (isAlreadyBusy) return;
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+/**
+ * Re-narrate every scene in a story workflow without re-running image gen.
+ * Use this after editing data/pronunciations.json (or any narration text)
+ * to refresh the audio + scene mp4s + final concat. Much faster than
+ * regenerateAssets since image gen is skipped (~10-15 min/workflow vs
+ * ~25 min for full regen).
+ */
+export async function rerenderStoryAudio(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+
+  // Always take ownership of the status — this function is invoked from the
+  // HTTP endpoint and the caller expects a complete end-to-end operation
+  // ending in 'done'. The previous "isAlreadyBusy" guard caused stuck
+  // workflows after interrupted runs left status='rendering'.
+  await updateWorkflow(id, (w) => {
+    w.status = 'rendering';
+    w.error = null;
+    return w;
+  });
+
+  (async () => {
+    const dir = await workflowDir(id);
+    await rerenderAudio(id, dir);
+    // Always concat to a fresh output.mp4 so the user gets the new audio
+    // baked into the downloadable / uploadable final video.
+    await renderWorkflow(id);
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] re-narrate failed:`, err);
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+/**
+ * Animate a single scene with the video model currently loaded in Draw
+ * Things (Wan / LTX / SVD). Heavy — minutes per scene. Writes
+ * scene-<i>-anim.mp4 and re-renders clip-<i>.mp4 to use it as the motion
+ * source. If the workflow was 'done', the final concat is auto-rebuilt.
+ */
+export async function animateStoryScene(id, sceneIndex) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+  if (
+    typeof sceneIndex !== 'number' ||
+    sceneIndex < 0 ||
+    sceneIndex >= (w.storyScenes?.length || 0)
+  ) {
+    throw new Error('invalid sceneIndex');
+  }
+
+  const wasDone = w.status === 'done';
+  const isAlreadyBusy = w.status === 'scraping' || w.status === 'rendering';
+
+  if (!isAlreadyBusy) {
+    await updateWorkflow(id, (w) => {
+      w.status = 'rendering';
+      w.error = null;
+      return w;
+    });
+  }
+
+  (async () => {
+    const dir = await workflowDir(id);
+    await animateScene(id, sceneIndex, dir);
+    if (isAlreadyBusy) return;
+    if (wasDone) {
+      await renderWorkflow(id);
+    } else {
+      await updateWorkflow(id, (w) => {
+        w.status = 'ready';
+        w.progress = null;
+        return w;
+      });
+    }
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] scene ${sceneIndex} animate failed:`, err);
+    if (isAlreadyBusy) return;
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+/**
+ * Variants-mode batch: kick off after script-ready to generate N variants
+ * for every scene + TTS in parallel. Status flow:
+ *   script-ready → scraping → variants-ready
+ * Used by the overnight batch runner and the UI's "Run variants" button.
+ */
+export async function startStoryVariantsMode(id, count = 5) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+  if (!w.storyScenes?.length) throw new Error('no scenes — generate script first');
+
+  await updateWorkflow(id, (w) => {
+    w.status = 'scraping';
+    w.error = null;
+    return w;
+  });
+
+  (async () => {
+    const dir = await workflowDir(id);
+    await generateAllSceneVariants(id, dir, count);
+    await updateWorkflow(id, (w) => {
+      w.status = 'variants-ready';
+      w.progress = null;
+      return w;
+    });
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] variants-mode failed:`, err);
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+/**
+ * Generate N image variants for a single scene without replacing the
+ * scene's canonical image. The user picks one via pickStoryVariant.
+ */
+export async function generateStoryVariants(id, sceneIndex, count = 5) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+  if (
+    typeof sceneIndex !== 'number' ||
+    sceneIndex < 0 ||
+    sceneIndex >= (w.storyScenes?.length || 0)
+  ) {
+    throw new Error('invalid sceneIndex');
+  }
+  const n = Math.max(1, Math.min(8, parseInt(count, 10) || 4));
+
+  const priorStatus = w.status;
+  const isAlreadyBusy = priorStatus === 'scraping' || priorStatus === 'rendering';
+  if (!isAlreadyBusy) {
+    await updateWorkflow(id, (w) => {
+      w.status = 'scraping';
+      w.error = null;
+      return w;
+    });
+  }
+
+  (async () => {
+    const dir = await workflowDir(id);
+    await generateSceneVariants(id, sceneIndex, dir, n);
+    if (isAlreadyBusy) return;
+    await updateWorkflow(id, (w) => {
+      w.status = priorStatus === 'done' ? 'done' : 'ready';
+      w.progress = null;
+      return w;
+    });
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] scene ${sceneIndex} variants failed:`, err);
+    if (isAlreadyBusy) return;
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+/**
+ * Promote a generated variant to be the scene's canonical image.
+ */
+export async function pickStoryVariant(id, sceneIndex, variantIdx) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+
+  // Pick is cheap (a file copy) — do it synchronously so the UI reflects
+  // the change immediately. No status change needed; the workflow stays
+  // in 'variants-ready' until the user explicitly triggers
+  // renderClipsFromVariants.
+  const dir = await workflowDir(id);
+  await pickSceneVariant(id, sceneIndex, variantIdx, dir);
+  return getWorkflow(id);
+}
+
+/**
+ * Render the silent scene clips for all scenes that have a picked image.
+ * Triggered by the "Generate clips from picks" button on the ImagesStage.
+ * Runs in the background and transitions the workflow's status to 'ready'
+ * once done — at which point the user can proceed to narration → compile.
+ */
+/**
+ * Force-re-render every picked scene's silent clip from its existing
+ * scene-N.png image. Skips the image-upgrade phase entirely (assumes
+ * images are already at the quality the user wants) and ignores the
+ * mtime check so motion-code changes (mood-driven motion, caption
+ * position, etc.) flow through without re-rolling images.
+ *
+ * Used by the Compile-stage "Re-render clips" button.
+ */
+export async function rerenderSceneClipsOnly(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+  const priorStatus = w.status;
+
+  await updateWorkflow(id, (w) => {
+    w.status = 'rendering';
+    w.error = null;
+    w.progress = { label: 'Re-rendering clips…', percent: 1 };
+    return w;
+  });
+
+  (async () => {
+    const dir = await workflowDir(id);
+    await renderAllPickedSceneClips(id, dir, { force: true, skipUpgrade: true });
+    await updateWorkflow(id, (w) => {
+      // Return to whatever pre-render status the workflow was in. If the
+      // user runs this from compile-done state, keep 'done' (the existing
+      // final mp4 is now stale — the stale-banner will surface that).
+      w.status =
+        priorStatus === 'done'
+          ? 'done'
+          : priorStatus === 'variants-ready'
+            ? 'variants-ready'
+            : 'ready';
+      w.progress = null;
+      w.imagesUpdatedAt = new Date().toISOString();
+      return w;
+    });
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] re-render clips failed:`, err);
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+/**
+ * Upgrade all preview-quality picked variants to full quality. Used by the
+ * Review stage so the user can see + tweak the final-quality images before
+ * committing to compile. Async; UI polls workflow.status / progress.
+ */
+export async function upgradePicksToFullQuality(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+  const priorStatus = w.status;
+
+  await updateWorkflow(id, (w) => {
+    w.status = 'scraping';
+    w.error = null;
+    w.progress = { label: 'Upgrading picks to full quality…', percent: 1 };
+    return w;
+  });
+
+  (async () => {
+    const dir = await workflowDir(id);
+    await upgradePickedVariants(id, dir);
+    await updateWorkflow(id, (w) => {
+      // Return to the pre-upgrade status (variants-ready or ready), preserving
+      // whatever the user was on track for. Compile is downstream.
+      w.status = priorStatus === 'done' ? 'done' : priorStatus === 'ready' ? 'ready' : 'variants-ready';
+      w.progress = null;
+      return w;
+    });
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] upgrade picks failed:`, err);
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
+}
+
+export async function renderClipsFromVariants(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+
+  await updateWorkflow(id, (w) => {
+    w.status = 'rendering';
+    w.error = null;
+    return w;
+  });
+
+  (async () => {
+    const dir = await workflowDir(id);
+    await renderAllPickedSceneClips(id, dir);
+    await updateWorkflow(id, (w) => {
+      const sceneCount = w.storyScenes?.length || 0;
+      const clipCount = (w.clips || []).length;
+      // Only flip to 'ready' if every scene has a clip. Otherwise stay
+      // in variants-ready so the UI keeps showing the picker for the
+      // unpicked scenes.
+      w.status = clipCount >= sceneCount ? 'ready' : 'variants-ready';
+      w.progress = null;
+      return w;
+    });
+  })().catch(async (err) => {
+    console.error(`[workflow ${id}] render clips failed:`, err);
+    await updateWorkflow(id, (w) => {
+      w.status = 'failed';
+      w.error = err.message;
+      w.progress = null;
+      return w;
+    });
+  });
+
+  return getWorkflow(id);
 }
 
 export async function rejectWorkflow(id) {
@@ -131,6 +1538,40 @@ export async function rejectWorkflow(id) {
   await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   if (w.outputPath) await fs.rm(w.outputPath, { force: true }).catch(() => {});
   await deleteWorkflow(id);
+}
+
+/**
+ * On server boot, mark any workflows that were mid-prepare or mid-render as
+ * failed. Async work doesn't survive a process restart, so without this they'd
+ * stay stuck in 'scraping'/'rendering' indefinitely and the Retry button
+ * wouldn't show.
+ */
+export async function recoverOrphanedWorkflows() {
+  const all = await listWorkflows();
+  let touched = 0;
+  let cleared = 0;
+  for (const w of all) {
+    if (w.status === 'scraping' || w.status === 'rendering') {
+      await updateWorkflow(w.id, (wf) => {
+        wf.status = 'failed';
+        wf.error = `Interrupted (was ${w.status}). Click Retry to start over.`;
+        wf.progress = null;
+        return wf;
+      });
+      touched++;
+    } else if (w.progress) {
+      // Workflow is done/ready/failed but still has a stale progress label
+      // from an earlier render — clear it so the UI doesn't claim it's
+      // still working.
+      await updateWorkflow(w.id, (wf) => {
+        wf.progress = null;
+        return wf;
+      });
+      cleared++;
+    }
+  }
+  if (touched > 0) console.log(`[recover] marked ${touched} interrupted workflow(s) as failed`);
+  if (cleared > 0) console.log(`[recover] cleared stale progress on ${cleared} workflow(s)`);
 }
 
 export { listWorkflows, getWorkflow };
