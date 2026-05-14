@@ -30,8 +30,23 @@ export const api = {
   rebuildPrompts: (id) => json('POST', `/api/workflows/${id}/rebuild-prompts`),
   regenerateScene: (id, sceneIndex) =>
     json('POST', `/api/workflows/${id}/regenerate-scene`, { sceneIndex }),
+  generateVariants: (id, sceneIndex, count = 5) =>
+    json('POST', `/api/workflows/${id}/scene-variants`, { sceneIndex, count }),
+  pickVariant: (id, sceneIndex, variantIdx) =>
+    json('POST', `/api/workflows/${id}/pick-variant`, { sceneIndex, variantIdx }),
+  startVariantsMode: (id, count = 5) =>
+    json('POST', `/api/workflows/${id}/start-variants-mode`, { count }),
+  renderClipsFromVariants: (id) =>
+    json('POST', `/api/workflows/${id}/render-clips-from-variants`),
+  upgradePicks: (id) =>
+    json('POST', `/api/workflows/${id}/upgrade-picks`),
+  rerenderClips: (id) =>
+    json('POST', `/api/workflows/${id}/rerender-clips`),
   rerenderScene: (id, sceneIndex) =>
     json('POST', `/api/workflows/${id}/rerender-scene`, { sceneIndex }),
+  animateScene: (id, sceneIndex) =>
+    json('POST', `/api/workflows/${id}/animate-scene`, { sceneIndex }),
+  rerenderAudio: (id) => json('POST', `/api/workflows/${id}/rerender-audio`),
   listVoices: () => json('GET', '/api/tts/voices'),
   approveWorkflow: (id) => json('POST', `/api/workflows/${id}/approve`),
   rejectWorkflow: (id) => json('POST', `/api/workflows/${id}/reject`),

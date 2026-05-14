@@ -51,7 +51,7 @@ function cleanFallback(title) {
  * mistakes: markdown code fences, line/block comments, trailing commas,
  * and smart/curly quotes.
  */
-function parseLooseJson(raw) {
+export function parseLooseJson(raw) {
   let text = String(raw || '').trim();
   // Strip markdown fences if Gemini wrapped its JSON in ```json ... ```
   text = text.replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '');
@@ -88,7 +88,7 @@ function parseLooseJson(raw) {
  * Per-model prompt-style hint. Gemini gets told what image model it's
  * writing for so it can pick the right dialect (tags vs sentences, etc.).
  */
-function modelHint(modelName) {
+export function modelHint(modelName) {
   const m = String(modelName || '').toLowerCase();
   if (m.includes('flux')) {
     return `TARGET IMAGE MODEL: ${modelName} (FLUX family). Prefer FLOWING NATURAL-LANGUAGE sentences over Danbooru-style tags. FLUX parses descriptive prose well.`;
@@ -124,11 +124,16 @@ export async function generateStoryScript(userPrompt, sceneCount = 10, options =
 USER STORY PROMPT: """${userPrompt}"""
 
 Return ONLY a valid JSON object (no comments, no trailing commas, no markdown fences) with these keys:
-- "style": ONE sentence describing the visual style for every scene (art direction, palette, mood). Be specific so the same world appears across every image.
-- "character": ONE sentence describing the main character with concrete physical details an image model can reproduce. Always specify quantity explicitly (e.g., "a single fox" not "a fox"). Include count of obvious features ("two eyes", "four paws") when the character is an animal.
+- "title": punchy YouTube Short title, 50-80 chars, hooky but accurate. No hashtags, no emojis.
+- "tags": array of 8-15 lowercase YouTube tags relevant to genre/characters/themes (no '#' prefix).
+- "style": ONE sentence. MUST START with the image-type label (e.g. "Painterly cartoon illustration", "Watercolor storybook painting"). Then brushwork/palette/lighting/mood. No conflicting styles.
+- "cast": array of every named character. Each: {"id": kebab-case, "name": display name, "description": one sentence. RULES: do NOT prefix with "a single"/"one" — count is stated at scene level; do NOT include the name; ALWAYS START WITH A HEIGHT/SCALE ANCHOR relative to a standard human, even for human characters ("Standard human height, …", "Towering frost giant twice human height, …", "Tiny field mouse the size of a thumb, …"); for animals include limb/eye counts; for iconic props use a NEUTRAL POSITION ("hammer at his belt", "sword sheathed", "crown upon his head") — not "holding"; simplified English, concrete details, no pronouns.}
+- "settings": array of every distinct location. Each: {"id": kebab-case, "name": display name, "description": one sentence with indoor/outdoor, architecture/materials, lighting + time of day + weather, foreground/background spatial cues.}
+- "character": ONE sentence describing the main character (legacy single-protagonist field — kept for backward compat). If "cast" has entries, leave "character" empty.
 - "scenes": an array of EXACTLY ${sceneCount} objects, each with:
-    - "imagePrompt": what we SEE in a SINGLE frozen moment, written naturally for a human to read. ONE main subject doing ONE clear action, simple background, clear framing (wide / medium / close-up). State subject COUNT explicitly. Avoid: multi-subject crowds, complex action sequences, motion blur, fast movement.
-    - "composedPrompt": a SINGLE optimized prompt for an SDXL image model. Comma-separated tag-style descriptors, weave the visual style, character details, action, composition, and setting into one coherent line. Order: style tags first, then subject (with count), then action/composition, then environment, then quality. Roughly 30-60 words. Do NOT repeat sentences — use short comma-separated phrases. Example: "storybook illustration, watercolor, soft brushwork, warm muted palette, 1girl, 7 years old, red hooded cloak, blue dress, brown braids, blue eyes, walking, narrow dirt path, dense forest, deep greens, wide shot, slightly ominous mood".
+    - "imagePrompt": what HAPPENS this moment. STRICT RULES: (1) START with framing + count: "Wide shot of Thor", "Two-shot of Thor and Hymir". (2) REFERENCE CAST BY NAME, never generic. (3) REFERENCE SETTING OBJECTS WITH "the". (4) USE SPATIAL CUES (foreground/background, left/right). (5) IF MULTIPLE CHARACTERS, INCLUDE A COMPARATIVE-HEIGHT PHRASE ("Hymir towering over Thor at twice his height", "the wolf cub barely taller than Tyr's boots") — without it foreground perspective makes characters appear wrong-sized. (6) ACTION + FRAMING + SPATIAL ONLY, no appearance/environment redescribe. (7) Simplified English, max ~30 words. (8) NEVER write "the main focus is", "particular attention to", "the camera captures".
+    - "cast": array of refs to cast members visible in this scene. Each ref: {"id": "thor"} or {"id": "tyr", "state": "right arm now ends at a stump"} if the character has changed since their canonical description.
+    - "setting": id (string) of the setting this scene takes place in.
     - "narration": what the narrator SAYS. 1-2 sentences. Conversational and vivid. No stage directions.
     - "durationSec": a number between 3 and 8 (aim around ${perScene}).
 
@@ -164,23 +169,57 @@ Image-prompt examples (study the framing):
   const responseSchema = {
     type: 'OBJECT',
     properties: {
+      title: { type: 'STRING' },
+      tags: { type: 'ARRAY', items: { type: 'STRING' } },
       style: { type: 'STRING' },
       character: { type: 'STRING' },
+      cast: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            id: { type: 'STRING' },
+            name: { type: 'STRING' },
+            description: { type: 'STRING' },
+          },
+          required: ['id', 'name', 'description'],
+        },
+      },
+      settings: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            id: { type: 'STRING' },
+            name: { type: 'STRING' },
+            description: { type: 'STRING' },
+          },
+          required: ['id', 'name', 'description'],
+        },
+      },
       scenes: {
         type: 'ARRAY',
         items: {
           type: 'OBJECT',
           properties: {
             imagePrompt: { type: 'STRING' },
-            composedPrompt: { type: 'STRING' },
             narration: { type: 'STRING' },
             durationSec: { type: 'NUMBER' },
+            cast: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: { id: { type: 'STRING' }, state: { type: 'STRING' } },
+                required: ['id'],
+              },
+            },
+            setting: { type: 'STRING' },
           },
-          required: ['imagePrompt', 'composedPrompt', 'narration', 'durationSec'],
+          required: ['imagePrompt', 'narration', 'durationSec'],
         },
       },
     },
-    required: ['style', 'character', 'scenes'],
+    required: ['style', 'scenes'],
   };
 
   const res = await fetch(
@@ -202,17 +241,53 @@ Image-prompt examples (study the framing):
   const json = await res.json();
   const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
   const parsed = parseLooseJson(text);
-  if (!parsed.scenes || !Array.isArray(parsed.scenes) || parsed.scenes.length !== sceneCount) {
-    throw new Error(`Gemini returned ${parsed.scenes?.length ?? 0} scenes, expected ${sceneCount}`);
+  // Accept ±2 scenes around the requested count — see captioner-claude.js
+  // for the rationale.
+  const got = parsed.scenes?.length ?? 0;
+  if (!parsed.scenes || !Array.isArray(parsed.scenes) || Math.abs(got - sceneCount) > 2) {
+    throw new Error(`Gemini returned ${got} scenes, expected ~${sceneCount}`);
   }
   return {
+    title: String(parsed.title || '').trim().slice(0, 100),
+    tags: Array.isArray(parsed.tags)
+      ? parsed.tags.map((t) => String(t || '').toLowerCase().trim()).filter(Boolean).slice(0, 20)
+      : [],
     style: String(parsed.style || '').trim(),
     character: String(parsed.character || '').trim(),
+    cast: Array.isArray(parsed.cast)
+      ? parsed.cast
+          .filter((c) => c && (c.id || c.name))
+          .map((c) => ({
+            id: String(c.id || c.name).toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 40),
+            name: String(c.name || c.id).trim().slice(0, 60),
+            description: String(c.description || '').trim().slice(0, 400),
+          }))
+      : [],
+    settings: Array.isArray(parsed.settings)
+      ? parsed.settings
+          .filter((s) => s && (s.id || s.name))
+          .map((s) => ({
+            id: String(s.id || s.name).toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 40),
+            name: String(s.name || s.id).trim().slice(0, 60),
+            description: String(s.description || '').trim().slice(0, 400),
+          }))
+      : [],
     scenes: parsed.scenes.map((s) => ({
       imagePrompt: String(s.imagePrompt || '').trim(),
       composedPrompt: String(s.composedPrompt || '').trim(),
       narration: String(s.narration || '').trim(),
       durationSec: Math.max(2, Math.min(12, Number(s.durationSec) || 5)),
+      cast: Array.isArray(s.cast)
+        ? s.cast
+            .filter((r) => r && (typeof r === 'string' || r.id))
+            .map((r) =>
+              typeof r === 'string'
+                ? { id: r }
+                : { id: String(r.id || '').trim(), state: r.state ? String(r.state).trim() : undefined }
+            )
+            .filter((r) => r.id)
+        : [],
+      setting: typeof s.setting === 'string' ? s.setting.trim() : (s.setting?.id || ''),
     })),
   };
 }

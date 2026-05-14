@@ -1,7 +1,13 @@
 import React from 'react';
 import WorkflowCard from './WorkflowCard.jsx';
 
-export default function WorkflowDetailPage({ workflow, profiles, onBack, onChange }) {
+export default function WorkflowDetailPage({
+  workflow,
+  profiles,
+  onBack,
+  onChange,
+  onOpenUploader,
+}) {
   if (!workflow) {
     return (
       <div className="detail-page">
@@ -19,7 +25,12 @@ export default function WorkflowDetailPage({ workflow, profiles, onBack, onChang
         ← Back to list
       </button>
 
-      <WorkflowCard workflow={workflow} profiles={profiles} onChange={onChange} />
+      <WorkflowCard
+        workflow={workflow}
+        profiles={profiles}
+        onChange={onChange}
+        onOpenUploader={onOpenUploader}
+      />
     </div>
   );
 }

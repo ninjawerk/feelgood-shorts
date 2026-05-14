@@ -109,6 +109,7 @@ export async function uploadShort({
   description,
   tags,
   privacyStatus = 'private',
+  thumbnailPath = null,
 }) {
   if (!profileId) throw new Error('No YouTube profile selected for upload');
   const auth = await authorizedClient(profileId);
@@ -130,10 +131,32 @@ export async function uploadShort({
     },
     media: { body: fs.createReadStream(filePath) },
   });
+  const videoId = res.data.id;
+
+  // Set custom thumbnail if provided. Requires the channel to have
+  // verified phone status — otherwise YouTube returns 403. Failure here
+  // is non-fatal: the upload succeeded, only the custom thumbnail didn't.
+  let thumbnailSet = false;
+  let thumbnailError = null;
+  if (thumbnailPath && videoId) {
+    try {
+      await yt.thumbnails.set({
+        videoId,
+        media: { body: fs.createReadStream(thumbnailPath) },
+      });
+      thumbnailSet = true;
+    } catch (err) {
+      thumbnailError = err?.errors?.[0]?.message || err?.message || String(err);
+      console.warn(`[youtube] thumbnail upload failed for ${videoId}: ${thumbnailError}`);
+    }
+  }
+
   return {
-    videoId: res.data.id,
-    watchUrl: `https://www.youtube.com/watch?v=${res.data.id}`,
+    videoId,
+    watchUrl: `https://www.youtube.com/watch?v=${videoId}`,
     privacyStatus: res.data.status?.privacyStatus || privacyStatus,
+    thumbnailSet,
+    thumbnailError,
   };
 }
 

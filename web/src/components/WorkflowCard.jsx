@@ -1,18 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api.js';
 import ClipTile from './ClipTile.jsx';
-import MetadataEditor from './MetadataEditor.jsx';
 
 const STATUS_EMOJI = {
   scraping: '🔍',
   'script-ready': '📝',
+  'variants-ready': '✨',
   ready: '✨',
   rendering: '🎬',
   done: '🎉',
   failed: '⚠️',
 };
 
-export default function WorkflowCard({ workflow: w, profiles, onChange }) {
+export default function WorkflowCard({ workflow: w, profiles, onChange, onOpenUploader }) {
   const ytConnected = profiles.length > 0;
   const assignedProfile = profiles.find((p) => p.id === w.profileId) || null;
   const uploadedProfile = profiles.find((p) => p.id === w.youtube?.profileId) || null;
@@ -25,8 +25,9 @@ export default function WorkflowCard({ workflow: w, profiles, onChange }) {
   const [speed, setSpeed] = useState(w.voiceSettings?.speed || 1.0);
   const [voices, setVoices] = useState([]);
   const [provider, setProvider] = useState('');
+  const [previewVoice, setPreviewVoice] = useState(null);
+  const previewAudioRef = useRef(null);
 
-  const [editingMeta, setEditingMeta] = useState(false);
   const [busy, setBusy] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -124,6 +125,53 @@ export default function WorkflowCard({ workflow: w, profiles, onChange }) {
     }
   };
 
+  const onPreviewVoice = (voiceId) => {
+    if (!voiceId) return;
+    // Stop any currently-playing preview
+    if (previewAudioRef.current) {
+      previewAudioRef.current.pause();
+      previewAudioRef.current = null;
+    }
+    if (previewVoice === voiceId) {
+      // Toggle off if same voice clicked twice
+      setPreviewVoice(null);
+      return;
+    }
+    setPreviewVoice(voiceId);
+    const audio = new Audio(`/api/tts/preview/${encodeURIComponent(voiceId)}`);
+    previewAudioRef.current = audio;
+    audio.onended = () => setPreviewVoice((v) => (v === voiceId ? null : v));
+    audio.onerror = () => setPreviewVoice((v) => (v === voiceId ? null : v));
+    audio.play().catch(() => setPreviewVoice((v) => (v === voiceId ? null : v)));
+  };
+
+  const onRerenderAudio = async () => {
+    if (
+      !confirm(
+        'Re-narrate every scene with the current voice + pronunciations? Images are kept, only audio + scene clips + final video are rebuilt. Takes ~5 min.'
+      )
+    )
+      return;
+    try {
+      // Save voice selection first so the rerender picks it up
+      await saveDraft({ style, character, qualityHints, scenes, voice, speed });
+      await api.rerenderAudio(w.id);
+      await onChange();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const onAnimateScene = async (i) => {
+    if (!confirm(`Animate scene ${i + 1} with the Wan video model? This takes ~2-5 min.`)) return;
+    try {
+      await api.animateScene(w.id, i);
+      await onChange();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
   const isFirstRun = w.status === 'script-ready';
   const generateLabel = isFirstRun
     ? '🎬 Generate images & narration'
@@ -149,7 +197,6 @@ export default function WorkflowCard({ workflow: w, profiles, onChange }) {
 
   const canApprove = w.status === 'ready';
   const canUpload = w.status === 'done' && (!w.youtube || w.youtube.status === 'failed');
-  const metaEditable = w.status === 'done' && w.youtube?.status !== 'uploaded';
   const showEditor = w.sourceMode === 'story' || (scenes && scenes.length > 0);
 
   const sceneRows = scenes.length
@@ -273,14 +320,24 @@ export default function WorkflowCard({ workflow: w, profiles, onChange }) {
                           sec
                         </label>
                         {clip && (
-                          <button
-                            type="button"
-                            className="secondary scene-rerender-btn"
-                            onClick={() => onRerenderScene(i)}
-                            title="Re-render this scene's video with fresh random parallax motion (no image regen)"
-                          >
-                            🎥 Re-render video
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              className="secondary scene-rerender-btn"
+                              onClick={() => onRerenderScene(i)}
+                              title="Re-render this scene's video with fresh random parallax motion (no image regen)"
+                            >
+                              🎥 Re-render
+                            </button>
+                            <button
+                              type="button"
+                              className="secondary scene-animate-btn"
+                              onClick={() => onAnimateScene(i)}
+                              title="Animate this scene with the Wan/LTX video model loaded in Draw Things (slow, ~2-5 min)"
+                            >
+                              ✨ Animate{clip.animated ? ' again' : ''}
+                            </button>
+                          </>
                         )}
                         {!clip && isFirstRun === false && (
                           <span className="hint">(image pending)</span>
@@ -341,27 +398,64 @@ export default function WorkflowCard({ workflow: w, profiles, onChange }) {
             <div className="voice-row">
               <label className="block-label">
                 Voice
-                <select
-                  value={voice}
-                  onChange={(e) => {
-                    setVoice(e.target.value);
-                    saveDraft({
-                      style,
-                      character,
-                      qualityHints,
-                      scenes,
-                      voice: e.target.value,
-                      speed,
-                    });
-                  }}
-                >
-                  <option value="">(use .env default)</option>
-                  {voices.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label}
-                    </option>
-                  ))}
-                </select>
+                <div className="voice-select-row">
+                  <select
+                    value={voice}
+                    onChange={(e) => {
+                      setVoice(e.target.value);
+                      saveDraft({
+                        style,
+                        character,
+                        qualityHints,
+                        scenes,
+                        voice: e.target.value,
+                        speed,
+                      });
+                    }}
+                  >
+                    <option value="">(use .env default)</option>
+                    {voices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="secondary voice-preview-btn"
+                    onClick={() => onPreviewVoice(voice)}
+                    disabled={!voice}
+                    title={voice ? `Preview ${voice}` : 'Pick a voice first'}
+                  >
+                    {previewVoice === voice ? '⏸ Stop' : '▶ Preview'}
+                  </button>
+                </div>
+                {voices.length > 0 && (
+                  <div className="voice-chip-row">
+                    {voices.map((v) => (
+                      <button
+                        key={v.id}
+                        type="button"
+                        className={`voice-chip ${voice === v.id ? 'active' : ''}`}
+                        onClick={() => {
+                          setVoice(v.id);
+                          saveDraft({
+                            style,
+                            character,
+                            qualityHints,
+                            scenes,
+                            voice: v.id,
+                            speed,
+                          });
+                          onPreviewVoice(v.id);
+                        }}
+                        title={`Pick + preview ${v.label}`}
+                      >
+                        {previewVoice === v.id ? '◼' : '▶'} {v.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </label>
               <label className="block-label">
                 Speed
@@ -381,6 +475,21 @@ export default function WorkflowCard({ workflow: w, profiles, onChange }) {
                 </div>
               </label>
             </div>
+            {(w.status === 'ready' || w.status === 'done') && (
+              <div className="voice-rerender-row">
+                <button
+                  type="button"
+                  onClick={onRerenderAudio}
+                  disabled={busy || saving}
+                  title="Re-narrate every scene with the current voice + pronunciation glossary. Images are kept; only audio + scene mp4s + final video are rebuilt."
+                >
+                  🎤 Re-narrate with this voice
+                </button>
+                <span className="hint">
+                  Keeps images, regenerates audio + scene clips. ~5 min.
+                </span>
+              </div>
+            )}
           </section>
         </>
       )}
@@ -401,18 +510,22 @@ export default function WorkflowCard({ workflow: w, profiles, onChange }) {
         <span className="yt-badge failed">Upload failed: {w.youtube.error}</span>
       )}
 
-      {metaEditable && (
-        <MetadataEditor
-          workflow={w}
-          expanded={editingMeta}
-          setExpanded={setEditingMeta}
-          onChange={onChange}
-        />
+      {w.status === 'done' && w.youtube?.status !== 'uploaded' && onOpenUploader && (
+        <div className="cta-banner">
+          <div>
+            <strong>📺 Ready to upload</strong>
+            <div className="hint">
+              Edit title, description, tags, and privacy on the upload page, then publish to
+              YouTube.
+            </div>
+          </div>
+          <button onClick={() => onOpenUploader(w.id)}>📺 Edit metadata & upload</button>
+        </div>
       )}
 
       {w.youtube?.status !== 'uploaded' && profiles.length > 0 && (
         <label className="profile-picker">
-          📺 Upload to:
+          📺 Channel:
           <select value={w.profileId || ''} onChange={onProfileChange}>
             <option value="">(none — pick a channel)</option>
             {profiles.map((p) => (
@@ -467,19 +580,13 @@ export default function WorkflowCard({ workflow: w, profiles, onChange }) {
               🔄 Retry
             </button>
           )}
-          {canUpload && (
+          {canUpload && onOpenUploader && (
             <button
-              disabled={busy || !ytConnected || !assignedProfile}
-              title={
-                !ytConnected
-                  ? 'Connect a YouTube account first'
-                  : !assignedProfile
-                    ? 'Pick a channel above'
-                    : `Upload to ${assignedProfile.channelTitle}`
-              }
-              onClick={wrap(() => api.uploadWorkflow(w.id))}
+              disabled={busy}
+              onClick={() => onOpenUploader(w.id)}
+              title="Open the upload page to edit metadata and publish"
             >
-              📺 Upload to {assignedProfile?.channelTitle || 'YouTube'}
+              📺 Edit & upload to YouTube
             </button>
           )}
           {w.status === 'done' && (

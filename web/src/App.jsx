@@ -4,8 +4,15 @@ import { viewFromUrl, urlForView } from './route.js';
 import Sidebar from './components/Sidebar.jsx';
 import WorkflowListPage from './components/WorkflowListPage.jsx';
 import WorkflowDetailPage from './components/WorkflowDetailPage.jsx';
+import MetadataPage from './components/MetadataPage.jsx';
+import ScriptStage from './components/stages/ScriptStage.jsx';
+import ImagesStage from './components/stages/ImagesStage.jsx';
+import ReviewStage from './components/stages/ReviewStage.jsx';
+import NarrationStage from './components/stages/NarrationStage.jsx';
+import CompileStage from './components/stages/CompileStage.jsx';
 import SettingsPage from './components/SettingsPage.jsx';
 import NewWorkflowDialog from './components/NewWorkflowDialog.jsx';
+import { nextStage } from './stages.js';
 
 const ACTIVE_PROFILE_KEY = 'fgs.activeProfileId';
 
@@ -121,7 +128,16 @@ export default function App() {
   }, [workflows, view.workflowId]);
 
   const openWorkflow = (id) => {
-    navigate({ page: 'detail', workflowId: id });
+    // Wizard mode: take the user to whichever stage the workflow is currently
+    // on. The `detail` view is now a thin redirector to that stage.
+    const w = workflows.find((x) => x.id === id);
+    const stage = w && w.sourceMode === 'story' ? nextStage(w) : 'detail';
+    navigate({ page: stage, workflowId: id });
+  };
+
+  const navigateToStage = (stage) => {
+    if (!view.workflowId) return;
+    navigate({ page: stage, workflowId: view.workflowId });
   };
 
   const backToList = () => {
@@ -167,7 +183,45 @@ export default function App() {
         />
       );
     }
+    if (['script', 'images', 'review', 'narration', 'compile'].includes(view.page)) {
+      const Stage = {
+        script: ScriptStage,
+        images: ImagesStage,
+        review: ReviewStage,
+        narration: NarrationStage,
+        compile: CompileStage,
+      }[view.page];
+      return (
+        <Stage
+          workflow={selectedWorkflow}
+          onBack={backToList}
+          onChange={refresh}
+          onNavigate={navigateToStage}
+        />
+      );
+    }
+    if (view.page === 'upload') {
+      return (
+        <MetadataPage
+          workflow={selectedWorkflow}
+          profiles={profiles}
+          onBack={backToList}
+          onChange={refresh}
+          onNavigate={navigateToStage}
+        />
+      );
+    }
     if (view.page === 'detail') {
+      // Story workflows: redirect to the appropriate stage. Reddit/Pexels
+      // workflows fall through to the legacy single-page card view.
+      if (selectedWorkflow?.sourceMode === 'story') {
+        const stage = nextStage(selectedWorkflow);
+        // Use a microtask so we don't update state during render.
+        Promise.resolve().then(() =>
+          navigate({ page: stage, workflowId: selectedWorkflow.id })
+        );
+        return null;
+      }
       return (
         <WorkflowDetailPage
           workflow={selectedWorkflow}

@@ -60,10 +60,18 @@ import {
   startStoryGeneration,
   regenerateStorySceneImage,
   rerenderStorySceneVideo,
+  rerenderStoryAudio,
+  animateStoryScene,
+  generateStoryVariants,
+  pickStoryVariant,
+  startStoryVariantsMode,
+  renderClipsFromVariants,
+  upgradePicksToFullQuality,
+  rerenderSceneClipsOnly,
   regenerateStoryAssets,
   rebuildStoryPrompts,
 } from './src/workflow.js';
-import { getTtsProvider } from './src/sources/tts.js';
+import { getTtsProvider, speakToMp3 } from './src/sources/tts.js';
 import {
   listSfx,
   deleteSfx,
@@ -100,7 +108,7 @@ const upload = multer({ dest: os.tmpdir(), limits: { fileSize: 25 * 1024 * 1024 
 
 const isProd = process.env.NODE_ENV === 'production';
 const app = express();
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '8mb' }));
 
 // --- API ---------------------------------------------------------------
 
@@ -220,6 +228,35 @@ app.get('/api/tts/voices', (_req, res) => {
   res.json({ provider: getTtsProvider(), voices: VOICE_LIBRARY[getTtsProvider()] || [] });
 });
 
+// Short sample phrase chosen to exercise vowels, sibilants, and a proper
+// noun so the listener gets a real sense of the voice — not just "hello".
+const VOICE_SAMPLE_TEXT =
+  'The brave warrior stood beneath the towering oak, gazing at the silver moon.';
+const VOICE_PREVIEW_DIR = path.resolve('data/voice-previews');
+
+app.get('/api/tts/preview/:voice', async (req, res) => {
+  try {
+    const provider = getTtsProvider();
+    const voice = String(req.params.voice || '').slice(0, 80);
+    // Sanitize the voice id for filename usage (Kokoro voices are ASCII;
+    // macOS `say` voices can have spaces and parens).
+    const safe = voice.replace(/[^A-Za-z0-9_-]+/g, '_');
+    if (!safe) return res.status(400).json({ error: 'voice required' });
+
+    fs.mkdirSync(VOICE_PREVIEW_DIR, { recursive: true });
+    const out = path.join(VOICE_PREVIEW_DIR, `${provider}-${safe}.mp3`);
+
+    if (!fs.existsSync(out) || fs.statSync(out).size === 0) {
+      await speakToMp3(VOICE_SAMPLE_TEXT, out, { voice });
+    }
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    fs.createReadStream(out).pipe(res);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.post('/api/workflows/:id/regenerate-scene', async (req, res) => {
   try {
     const sceneIndex = Number(req.body?.sceneIndex);
@@ -234,6 +271,84 @@ app.post('/api/workflows/:id/rerender-scene', async (req, res) => {
   try {
     const sceneIndex = Number(req.body?.sceneIndex);
     const w = await rerenderStorySceneVideo(req.params.id, sceneIndex);
+    res.json(toClient(w));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/workflows/:id/rerender-audio', async (req, res) => {
+  try {
+    const w = await rerenderStoryAudio(req.params.id);
+    res.json(toClient(w));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/workflows/:id/start-variants-mode', async (req, res) => {
+  try {
+    const count = req.body?.count;
+    const w = await startStoryVariantsMode(req.params.id, count);
+    res.json(toClient(w));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/workflows/:id/scene-variants', async (req, res) => {
+  try {
+    const sceneIndex = Number(req.body?.sceneIndex);
+    const count = req.body?.count;
+    const w = await generateStoryVariants(req.params.id, sceneIndex, count);
+    res.json(toClient(w));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/workflows/:id/rerender-clips', async (req, res) => {
+  try {
+    const w = await rerenderSceneClipsOnly(req.params.id);
+    res.json(toClient(w));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/workflows/:id/upgrade-picks', async (req, res) => {
+  try {
+    const w = await upgradePicksToFullQuality(req.params.id);
+    res.json(toClient(w));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/workflows/:id/render-clips-from-variants', async (req, res) => {
+  try {
+    const w = await renderClipsFromVariants(req.params.id);
+    res.json(toClient(w));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/workflows/:id/pick-variant', async (req, res) => {
+  try {
+    const sceneIndex = Number(req.body?.sceneIndex);
+    const variantIdx = Number(req.body?.variantIdx);
+    const w = await pickStoryVariant(req.params.id, sceneIndex, variantIdx);
+    res.json(toClient(w));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/workflows/:id/animate-scene', async (req, res) => {
+  try {
+    const sceneIndex = Number(req.body?.sceneIndex);
+    const w = await animateStoryScene(req.params.id, sceneIndex);
     res.json(toClient(w));
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -400,6 +515,43 @@ app.get('/clips/:id/:name', (req, res) => {
   res.sendFile(p);
 });
 
+// Canonical per-scene image (scene-N.png) — used when a scene has been
+// re-rolled but no clip has been rendered yet.
+app.get('/api/workflows/:id/scene-image/:scene', (req, res) => {
+  const { id, scene } = req.params;
+  if (!/^[a-f0-9-]+$/i.test(id) || !/^\d+$/.test(scene)) {
+    return res.status(400).end();
+  }
+  const p = path.resolve('data/workflows', id, `scene-${scene}.png`);
+  if (!fs.existsSync(p)) return res.status(404).end();
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(p);
+});
+
+// Per-scene image-variant PNGs (for the variant picker on the ImagesStage).
+app.get('/api/workflows/:id/scene-variant/:scene/:variant', (req, res) => {
+  const { id, scene, variant } = req.params;
+  if (!/^[a-f0-9-]+$/i.test(id) || !/^\d+$/.test(scene) || !/^\d+$/.test(variant)) {
+    return res.status(400).end();
+  }
+  const p = path.resolve('data/workflows', id, `scene-${scene}-variant-${variant}.png`);
+  if (!fs.existsSync(p)) return res.status(404).end();
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.sendFile(p);
+});
+
+// Per-scene narration audio for the NarrationStage's "▶ Play audio" buttons.
+app.get('/api/workflows/:id/scene-audio/:index', (req, res) => {
+  const { id, index } = req.params;
+  if (!/^[a-f0-9-]+$/i.test(id) || !/^\d+$/.test(index)) {
+    return res.status(400).end();
+  }
+  const p = path.resolve('data/workflows', id, `scene-${index}.mp3`);
+  if (!fs.existsSync(p)) return res.status(404).end();
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.sendFile(p);
+});
+
 function toClient(w) {
   const metadata = effectiveMetadata(w);
   return {
@@ -409,10 +561,13 @@ function toClient(w) {
     error: w.error,
     progress: w.progress || null,
     clips: (w.clips || []).map((c) => {
-      // Cache-bust the static file URLs using a hash of the source URL. Same
-      // file path can hold different content after a swap or reorder, so the
-      // browser otherwise serves the stale cached copy.
-      const v = shortHash(c.url);
+      // Cache-bust the static file URLs using a hash of source URL +
+      // imagesUpdatedAt. For story scenes the underlying file path is
+      // stable (scene-N.png / clip-N.mp4) so we need a separate signal
+      // to invalidate the browser cache after a re-roll. Workflow-level
+      // imagesUpdatedAt does the job — bumps every time any scene is
+      // regenerated, forcing all thumbs to refetch.
+      const v = shortHash(c.url + '|' + (w.imagesUpdatedAt || ''));
       return {
         index: c.index,
         type: c.type || 'reddit',
@@ -437,10 +592,18 @@ function toClient(w) {
     rankingTopic: w.rankingTopic || '',
     sourceMode: w.sourceMode || 'auto',
     storyContext: w.storyContext || null,
-    storyScenes: w.storyScenes || [],
+    // Pass scenes through verbatim — includes imageBuiltFromPrompt + cast +
+    // setting + composedPrompt for the wizard.
+    storyScenes: (w.storyScenes || []).map((s) => ({ ...s })),
     voiceSettings: w.voiceSettings || { voice: null, speed: null },
     soundEffects: w.soundEffects || [],
     soundEffectsApplied: !!w.soundEffectsApplied,
+    // Stage timestamps for the wizard's "stale" indicators.
+    imagesUpdatedAt: w.imagesUpdatedAt || null,
+    narrationUpdatedAt: w.narrationUpdatedAt || null,
+    compiledAt: w.compiledAt || null,
+    // storyScenes already has imageBuiltFromPrompt per-scene; the client
+    // compares it to scene.composedPrompt to detect stale images.
     candidates: (w.candidates || []).map((c) => ({
       type: c.type,
       url: c.url,

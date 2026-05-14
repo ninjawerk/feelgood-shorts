@@ -11,6 +11,16 @@ import { randomUUID } from 'node:crypto';
 
 const UPSCALE = () => parseFloat(process.env.DRAW_THINGS_UPSCALE || '2');
 
+// Wan 2.2 / LTX models default to ~16 fps. Override via env if you load a
+// different video model that uses a different framerate.
+const VIDEO_FPS = () => parseInt(process.env.DRAW_THINGS_VIDEO_FPS || '16', 10);
+// Optional override for num_frames. When unset we trust whatever the user
+// configured in Draw Things' UI (settings.num_frames).
+const VIDEO_NUM_FRAMES = () =>
+  process.env.DRAW_THINGS_VIDEO_FRAMES
+    ? parseInt(process.env.DRAW_THINGS_VIDEO_FRAMES, 10)
+    : null;
+
 const BASE = () => process.env.DRAW_THINGS_URL || 'http://localhost:7860';
 const W = () => parseInt(process.env.DRAW_THINGS_WIDTH || '1024', 10);
 const H = () => parseInt(process.env.DRAW_THINGS_HEIGHT || '1792', 10);
@@ -18,12 +28,12 @@ const TIMEOUT_MS = () =>
   Math.max(60_000, parseInt(process.env.DRAW_THINGS_TIMEOUT_SEC || '1800', 10) * 1000);
 
 // Node's built-in fetch (undici) has its own 5-minute headers/body timeouts
-// that fire independently of any AbortController we set. FLUX dev at 28 steps
-// regularly takes >5 minutes on cold start, so we use a dispatcher with the
-// timeouts cranked way up.
+// that fire independently of any AbortController we set. Wan/LTX video
+// generation on M1 Max regularly takes 20-40 min, so timeouts are cranked
+// to 2 hours.
 const longAgent = new Agent({
-  headersTimeout: 30 * 60 * 1000, // 30 min
-  bodyTimeout: 30 * 60 * 1000,
+  headersTimeout: 2 * 60 * 60 * 1000, // 2h
+  bodyTimeout: 2 * 60 * 60 * 1000,
   connectTimeout: 10 * 1000,
 });
 
@@ -129,8 +139,14 @@ function defaultStepsFor(modelName) {
  * to the second pass when CONTROLNET_MODEL is set in .env and the user has
  * the corresponding ControlNet loaded in Draw Things.
  */
-export async function generateImage({ prompt, anchorImageB64, seed }) {
-  const draftBuf = await generateOnce({ prompt, anchorImageB64, seed });
+export async function generateImage({ prompt, anchorImageB64, seed, quick = false }) {
+  // Quick mode: skip refinement + hand inpaint + upscale. Also runs the
+  // base pass at reduced steps. Used for variant previews — the picked
+  // variant is regenerated at full quality at compile time using the
+  // same (prompt, seed) so the final image matches the preview.
+  const draftBuf = await generateOnce({ prompt, anchorImageB64, seed, quick });
+
+  if (quick) return draftBuf;
 
   const refine = (process.env.REFINEMENT_ENABLED || 'true').toLowerCase() !== 'false';
   let result = draftBuf;
@@ -162,6 +178,41 @@ export async function generateImage({ prompt, anchorImageB64, seed }) {
   }
 
   return result;
+}
+
+/**
+ * Cover-fit + center-crop an image to an exact size via ffmpeg. Used to
+ * downscale our portrait scene stills (e.g. 1664x2432) to whatever
+ * resolution a video model is loaded at (e.g. 768x768) before sending —
+ * sending oversized init_images crashes Draw Things' canvas.
+ */
+async function resizeImageToFit(imageBuf, targetW, targetH) {
+  const tmpId = randomUUID();
+  const inPath = path.join(tmpdir(), `fgs-fit-in-${tmpId}.png`);
+  const outPath = path.join(tmpdir(), `fgs-fit-out-${tmpId}.png`);
+  await writeFile(inPath, imageBuf);
+  try {
+    await new Promise((resolve, reject) => {
+      const p = spawn('ffmpeg', [
+        '-y',
+        '-i', inPath,
+        '-vf',
+        `scale=${targetW}:${targetH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${targetW}:${targetH}`,
+        outPath,
+      ]);
+      let stderr = '';
+      p.stderr.on('data', (d) => (stderr += d.toString()));
+      p.on('error', reject);
+      p.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`ffmpeg resize ${code}: ${stderr.slice(-300)}`));
+      });
+    });
+    return await readFile(outPath);
+  } finally {
+    await rm(inPath, { force: true }).catch(() => {});
+    await rm(outPath, { force: true }).catch(() => {});
+  }
 }
 
 /**
@@ -284,7 +335,7 @@ async function inpaintHands({ prompt, imageBuf }) {
   return Buffer.from(b64, 'base64');
 }
 
-async function generateOnce({ prompt, anchorImageB64, seed }) {
+async function generateOnce({ prompt, anchorImageB64, seed, quick = false }) {
   const settings = await readCurrentSettings();
   const target = defaultStepsFor(settings.model);
   let steps;
@@ -301,6 +352,10 @@ async function generateOnce({ prompt, anchorImageB64, seed }) {
     );
     steps = target;
   }
+  // Quick mode: aggressively cut steps for a fast preview (~25% of full).
+  // The picked variant gets regenerated at full quality later — same seed
+  // + prompt, so the final image will be a refined version of the preview.
+  if (quick) steps = Math.max(5, Math.round(steps * 0.25));
 
   const common = {
     prompt,
@@ -384,6 +439,71 @@ async function refinePass({ prompt, seed, draftBuf }) {
   const b64 = json.images?.[0];
   if (!b64) throw new Error('refinement returned no image');
   return Buffer.from(b64, 'base64');
+}
+
+/**
+ * Image-to-video via a Wan/LTX/SVD model loaded in Draw Things. Draw Things
+ * reuses the same /sdapi/v1/img2img endpoint — when a video model is loaded,
+ * the response's `images` array contains every output frame as a base64 PNG
+ * instead of one final image. We return those buffers and let the caller
+ * assemble them into an mp4 with ffmpeg.
+ *
+ * Returns { frames: Buffer[], fps, width, height, frameCount }.
+ */
+export async function generateVideo({ prompt, imageBuf, seed }) {
+  const settings = await readCurrentSettings();
+  const m = String(settings.model || '').toLowerCase();
+  const isVideoModel =
+    m.includes('wan') || m.includes('ltx') || m.includes('svd') || m.includes('cogvideo');
+  if (!isVideoModel) {
+    throw new Error(
+      `current Draw Things model "${settings.model}" is not a video model — load Wan / LTX / SVD first`
+    );
+  }
+
+  const numFrames = VIDEO_NUM_FRAMES() ?? settings.num_frames ?? 81;
+  const width = settings.width || 768;
+  const height = settings.height || 768;
+
+  // CRITICAL: resize the input image to Wan's loaded resolution before
+  // sending. Feeding a 4MP scene image to a 768x768 model makes Draw Things'
+  // infinite canvas OOM-crash in layoutSubviews when it tries to display
+  // the input + frame previews. We cover-fit + center-crop to the exact
+  // dimensions so aspect matches the model's training distribution.
+  const resizedBuf = await resizeImageToFit(imageBuf, width, height);
+
+  const body = {
+    prompt,
+    negative_prompt: NEGATIVE,
+    seed: typeof seed === 'number' ? seed : -1,
+    width,
+    height,
+    steps: settings.steps || 16,
+    cfg_scale: settings.guidance_scale ?? 5,
+    batch_size: 1,
+    n_iter: 1,
+    init_images: [resizedBuf.toString('base64')],
+    // NB: do NOT pass denoising_strength=0 here — Wan/LTX interpret that
+    // as "don't change anything" and return just the start frame. Let
+    // Draw Things use its default for the loaded video model.
+    num_frames: numFrames,
+  };
+
+  console.log(
+    `[drawthings] generating video: model=${settings.model} ${width}x${height} ` +
+      `frames=${numFrames} steps=${body.steps}`
+  );
+  const json = await postJson('/sdapi/v1/img2img', body, TIMEOUT_MS());
+  const arr = Array.isArray(json.images) ? json.images : [];
+  if (arr.length === 0) throw new Error('Draw Things returned no frames');
+  const frames = arr.map((b64) => Buffer.from(b64, 'base64'));
+  return {
+    frames,
+    fps: VIDEO_FPS(),
+    width,
+    height,
+    frameCount: frames.length,
+  };
 }
 
 /**

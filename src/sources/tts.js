@@ -1,6 +1,58 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
+
+/**
+ * Per-word pronunciation glossary applied to narration text right before
+ * TTS synthesis. Captions on screen still show the original spelling
+ * (Mjölnir), but the audio gets the phonetic version (Myolneer). Reload
+ * each time the file changes by stat-ing mtime — cheap and means edits
+ * take effect without a server restart.
+ */
+const GLOSSARY_PATH = path.resolve('data/pronunciations.json');
+let _glossaryCache = null;
+let _glossaryMtimeMs = 0;
+
+function loadGlossary() {
+  try {
+    const stat = fsSync.statSync(GLOSSARY_PATH);
+    if (_glossaryCache && stat.mtimeMs === _glossaryMtimeMs) return _glossaryCache;
+    const raw = JSON.parse(fsSync.readFileSync(GLOSSARY_PATH, 'utf8'));
+    // Strip out keys that start with `_` so users can include comments.
+    const entries = Object.entries(raw).filter(([k]) => !k.startsWith('_'));
+    _glossaryCache = entries.map(([from, to]) => ({
+      from,
+      to,
+      // Word-boundary regex, case-insensitive. \b doesn't work around
+      // non-ASCII letters (Mjölnir's ö breaks it), so we manually wrap
+      // with lookarounds for non-letter / start / end.
+      re: new RegExp(
+        `(?<![\\p{L}\\p{N}])${escapeRe(from)}(?![\\p{L}\\p{N}])`,
+        'giu'
+      ),
+    }));
+    _glossaryMtimeMs = stat.mtimeMs;
+    return _glossaryCache;
+  } catch (err) {
+    // No file or invalid JSON — silently skip. Glossary is optional.
+    _glossaryCache = [];
+    _glossaryMtimeMs = 0;
+    return _glossaryCache;
+  }
+}
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function applyPronunciations(text) {
+  const glossary = loadGlossary();
+  if (!glossary.length) return text;
+  let out = text;
+  for (const { re, to } of glossary) out = out.replace(re, to);
+  return out;
+}
 
 function run(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -111,15 +163,18 @@ async function speakWithPiper(text, outMp3Path, opts = {}) {
  */
 export async function speakToMp3(text, outMp3Path, opts = {}) {
   await fs.mkdir(path.dirname(outMp3Path), { recursive: true });
+  // Pre-substitute proper nouns from data/pronunciations.json. Captions
+  // upstream are unaffected — only the spoken audio is.
+  const ttsText = applyPronunciations(text);
   const provider = (process.env.TTS_PROVIDER || 'say').toLowerCase();
   switch (provider) {
     case 'kokoro':
-      return speakWithKokoro(text, outMp3Path, opts);
+      return speakWithKokoro(ttsText, outMp3Path, opts);
     case 'piper':
-      return speakWithPiper(text, outMp3Path, opts);
+      return speakWithPiper(ttsText, outMp3Path, opts);
     case 'say':
     default:
-      return speakWithSay(text, outMp3Path, opts);
+      return speakWithSay(ttsText, outMp3Path, opts);
   }
 }
 
