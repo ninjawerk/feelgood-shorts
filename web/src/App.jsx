@@ -10,7 +10,10 @@ import ImagesStage from './components/stages/ImagesStage.jsx';
 import ReviewStage from './components/stages/ReviewStage.jsx';
 import NarrationStage from './components/stages/NarrationStage.jsx';
 import CompileStage from './components/stages/CompileStage.jsx';
+import MusicStage from './components/stages/MusicStage.jsx';
 import SettingsPage from './components/SettingsPage.jsx';
+import AnalyticsDashboard from './components/AnalyticsDashboard.jsx';
+import VoiceStudio from './components/VoiceStudio.jsx';
 import NewWorkflowDialog from './components/NewWorkflowDialog.jsx';
 import { nextStage } from './stages.js';
 
@@ -117,6 +120,19 @@ export default function App() {
     [workflows, activeProfile]
   );
 
+  // Split workflows by videoMode so the sidebar shows Shorts vs Long-form
+  // separately, and each page only renders its own. videoMode is defaulted
+  // to 'short' server-side for any workflow created before the field
+  // existed, so the partition is total.
+  const shortWorkflows = useMemo(
+    () => visibleWorkflows.filter((w) => (w.videoMode || 'short') !== 'long'),
+    [visibleWorkflows]
+  );
+  const longWorkflows = useMemo(
+    () => visibleWorkflows.filter((w) => w.videoMode === 'long'),
+    [visibleWorkflows]
+  );
+
   const failedCount = useMemo(
     () => visibleWorkflows.filter((w) => w.status === 'failed').length,
     [visibleWorkflows]
@@ -149,9 +165,9 @@ export default function App() {
     navigate({ page: 'workflows', workflowId: null });
   };
 
-  const onCreate = async ({ prompt, sourceMode }) => {
+  const onCreate = async ({ prompt, sourceMode, videoMode }) => {
     if (!activeProfile) return;
-    const w = await api.createWorkflow({ profileId: activeProfile.id, prompt, sourceMode });
+    const w = await api.createWorkflow({ profileId: activeProfile.id, prompt, sourceMode, videoMode });
     setNewDialogOpen(false);
     refresh();
     openWorkflow(w.id);
@@ -183,13 +199,20 @@ export default function App() {
         />
       );
     }
-    if (['script', 'images', 'review', 'narration', 'compile'].includes(view.page)) {
+    if (view.page === 'analytics') {
+      return <AnalyticsDashboard activeProfile={activeProfile} />;
+    }
+    if (view.page === 'voice') {
+      return <VoiceStudio />;
+    }
+    if (['script', 'images', 'review', 'narration', 'compile', 'music'].includes(view.page)) {
       const Stage = {
         script: ScriptStage,
         images: ImagesStage,
         review: ReviewStage,
         narration: NarrationStage,
         compile: CompileStage,
+        music: MusicStage,
       }[view.page];
       return (
         <Stage
@@ -231,13 +254,25 @@ export default function App() {
         />
       );
     }
-    // 'workflows' is the default
+    if (view.page === 'workflows-long') {
+      return (
+        <WorkflowListPage
+          workflows={longWorkflows}
+          activeProfile={activeProfile}
+          onOpen={openWorkflow}
+          onNew={() => setNewDialogOpen({ videoMode: 'long' })}
+          videoMode="long"
+        />
+      );
+    }
+    // 'workflows' is the default — Shorts only
     return (
       <WorkflowListPage
-        workflows={visibleWorkflows}
+        workflows={shortWorkflows}
         activeProfile={activeProfile}
         onOpen={openWorkflow}
-        onNew={() => setNewDialogOpen(true)}
+        onNew={() => setNewDialogOpen({ videoMode: 'short' })}
+        videoMode="short"
       />
     );
   };
@@ -248,16 +283,36 @@ export default function App() {
         profiles={profiles}
         activeProfileId={activeProfileId}
         view={view}
-        workflowCount={visibleWorkflows.length}
+        workflowCount={shortWorkflows.length}
+        longCount={longWorkflows.length}
         failedCount={failedCount}
         onSelectProfile={onSelectProfile}
         onNavigate={navigate}
       />
-      <main className="main-content">{renderPage()}</main>
+      <main
+        className={`main-content ${
+          // Flip image previews to 16:9 landscape when we're on a long-form
+          // workflow page or the long-form list. CSS rules under
+          // `.videoMode-long` override the default 9:16 aspect on thumbs,
+          // variant tiles, scene previews, etc.
+          view.page === 'workflows-long' ||
+          (selectedWorkflow?.videoMode === 'long' &&
+            ['script', 'images', 'review', 'narration', 'compile', 'music', 'upload', 'detail'].includes(
+              view.page
+            ))
+            ? 'videoMode-long'
+            : ''
+        }`}
+      >
+        {renderPage()}
+      </main>
 
       <NewWorkflowDialog
-        open={newDialogOpen}
+        open={!!newDialogOpen}
         profile={activeProfile}
+        videoMode={
+          typeof newDialogOpen === 'object' ? newDialogOpen.videoMode : 'short'
+        }
         onClose={() => setNewDialogOpen(false)}
         onSubmit={onCreate}
       />

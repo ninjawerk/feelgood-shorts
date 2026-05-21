@@ -22,6 +22,7 @@ export default function WorkflowCard({ workflow: w, profiles, onChange, onOpenUp
   const [qualityHints, setQualityHints] = useState(w.storyContext?.qualityHints || '');
   const [scenes, setScenes] = useState(() => [...(w.storyScenes || [])]);
   const [voice, setVoice] = useState(w.voiceSettings?.voice || '');
+  const [baseSpeed, setBaseSpeed] = useState(1.0);
   const [speed, setSpeed] = useState(w.voiceSettings?.speed || 1.0);
   const [voices, setVoices] = useState([]);
   const [provider, setProvider] = useState('');
@@ -46,8 +47,9 @@ export default function WorkflowCard({ workflow: w, profiles, onChange, onOpenUp
     setQualityHints(w.storyContext?.qualityHints || '');
     setScenes([...(w.storyScenes || [])]);
     setVoice(w.voiceSettings?.voice || '');
-    setSpeed(w.voiceSettings?.speed || 1.0);
-  }, [w.id, w.status, (w.storyScenes || []).length]);
+    // Show the effective speed: per-workflow override if set, else global default.
+    setSpeed(w.voiceSettings?.speed || baseSpeed);
+  }, [w.id, w.status, (w.storyScenes || []).length, baseSpeed]);
 
   useEffect(() => {
     api
@@ -55,6 +57,10 @@ export default function WorkflowCard({ workflow: w, profiles, onChange, onOpenUp
       .then((r) => {
         setVoices(r.voices || []);
         setProvider(r.provider || '');
+        if (typeof r.baseSpeed === 'number' && r.baseSpeed > 0) {
+          setBaseSpeed(r.baseSpeed);
+          if (!w.voiceSettings?.speed) setSpeed(r.baseSpeed);
+        }
       })
       .catch(() => {});
   }, []);
@@ -71,7 +77,17 @@ export default function WorkflowCard({ workflow: w, profiles, onChange, onOpenUp
           qualityHints: next.qualityHints,
         },
         storyScenes: next.scenes,
-        voiceSettings: { voice: next.voice || null, speed: next.speed || null },
+        // Slider matching the global baseSpeed (or 1.0) means "inherit
+        // global default", not "lock to that exact value as an override".
+        voiceSettings: {
+          voice: next.voice || null,
+          speed:
+            !next.speed ||
+            Math.abs(next.speed - baseSpeed) < 0.001 ||
+            Math.abs(next.speed - 1.0) < 0.001
+              ? null
+              : next.speed,
+        },
       });
       await onChange();
       setSaved(true);
