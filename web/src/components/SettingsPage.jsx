@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api.js';
+import VoiceLibrary from './VoiceLibrary.jsx';
 
 export default function SettingsPage({ profile, onChange, onDisconnected }) {
   const [subsText, setSubsText] = useState('');
@@ -11,6 +12,22 @@ export default function SettingsPage({ profile, onChange, onDisconnected }) {
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState(null);
+  const [ttsStatus, setTtsStatus] = useState(null);
+
+  // Poll TTS provider status for the inline panel. Same shape the badge
+  // uses — provider, cosyvoice: { status, modelLoaded, refLoaded, ... }.
+  useEffect(() => {
+    let stopped = false;
+    const tick = async () => {
+      try {
+        const s = await api.ttsStatus();
+        if (!stopped) setTtsStatus(s);
+      } catch {}
+    };
+    tick();
+    const id = setInterval(tick, 5000);
+    return () => { stopped = true; clearInterval(id); };
+  }, []);
 
   useEffect(() => {
     setSubsText((profile.config?.sources?.reddit?.subreddits || []).join('\n'));
@@ -130,6 +147,89 @@ export default function SettingsPage({ profile, onChange, onDisconnected }) {
           placeholder="e.g. cat moments, fail compilations, cut-off memes"
           maxLength={60}
         />
+      </section>
+
+      <section className="settings-section">
+        <h2>🗣 Narration (TTS)</h2>
+        <p className="settings-hint">
+          Provider is set via <code>TTS_PROVIDER</code> in <code>.env</code>.
+          When CosyVoice 2 is the provider, this server auto-spawns the local
+          model server (<code>bin/cosyvoice_start.sh</code>) on startup and
+          watches its health.
+        </p>
+        {!ttsStatus ? (
+          <div className="hint">Loading status…</div>
+        ) : ttsStatus.provider !== 'cosyvoice' && ttsStatus.provider !== 'cosy' ? (
+          <div className="tts-status-row">
+            <span className="tts-badge tts-badge-info">🎙 {ttsStatus.provider}</span>
+            <span className="hint">
+              Non-managed provider — no health checks needed. Switch to
+              CosyVoice in <code>.env</code> to enable per-mood inflection.
+            </span>
+          </div>
+        ) : (
+          <div className="tts-status-block">
+            <div className="tts-status-row">
+              {(() => {
+                const cv = ttsStatus.cosyvoice || {};
+                const cls =
+                  cv.status === 'healthy' ? 'tts-badge-ok'
+                  : cv.status === 'starting' ? 'tts-badge-warn'
+                  : 'tts-badge-bad';
+                const label =
+                  cv.status === 'healthy' ? 'CosyVoice ready'
+                  : cv.status === 'starting' ? 'CosyVoice loading…'
+                  : cv.status === 'crashed' ? 'CosyVoice crashed'
+                  : cv.status === 'unhealthy' ? 'CosyVoice unreachable'
+                  : 'CosyVoice disabled';
+                return <span className={`tts-badge ${cls}`}>{label}</span>;
+              })()}
+              <span className="hint">{ttsStatus.cosyvoice?.serverUrl}</span>
+            </div>
+            <dl className="tts-status-dl">
+              <dt>Reference voice</dt>
+              <dd>
+                {ttsStatus.cosyvoice?.refWav ? (
+                  <code>{ttsStatus.cosyvoice.refWav}</code>
+                ) : (
+                  <em>Not configured — set <code>COSYVOICE_REF_WAV</code> in <code>.env</code></em>
+                )}
+                {ttsStatus.cosyvoice?.refLoaded ? ' ✓' : ' ⚠ not found'}
+              </dd>
+              <dt>Model</dt>
+              <dd>{ttsStatus.cosyvoice?.modelLoaded ? 'Loaded' : 'Not loaded yet'}</dd>
+              <dt>PID</dt>
+              <dd>{ttsStatus.cosyvoice?.pid || '—'}</dd>
+              {ttsStatus.cosyvoice?.restartCount > 0 && (
+                <>
+                  <dt>Restarts</dt>
+                  <dd>{ttsStatus.cosyvoice.restartCount}</dd>
+                </>
+              )}
+              {ttsStatus.cosyvoice?.lastError && (
+                <>
+                  <dt>Last error</dt>
+                  <dd className="tts-status-err">{ttsStatus.cosyvoice.lastError}</dd>
+                </>
+              )}
+            </dl>
+            {ttsStatus.cosyvoice?.lastLog && ttsStatus.cosyvoice.status !== 'healthy' && (
+              <details className="tts-status-log">
+                <summary>Recent log output</summary>
+                <pre>{ttsStatus.cosyvoice.lastLog}</pre>
+              </details>
+            )}
+          </div>
+        )}
+
+        <h3 className="settings-subheading">Voice library</h3>
+        <p className="settings-hint">
+          Each tile is a reference clip CosyVoice will clone. Premade voices
+          come from CC0 LibriVox audiobook recordings — real human narrators
+          in the documentary-history register. Preview, pick one, or upload
+          your own clip.
+        </p>
+        <VoiceLibrary />
       </section>
 
       <section className="settings-section">

@@ -55,6 +55,14 @@ export default function CompileStage({ workflow: w, onBack, onChange, onNavigate
   const progressPct = w.progress?.percent ?? 0;
   const compileStale = isCompileStale(w);
 
+  // Count scenes still sitting at preview quality — these are the ones the
+  // upgrade-to-full step would re-render at compile time. Knowing the count
+  // lets the user weigh "5 min faster" vs "softer images".
+  const previewCount = scenes.filter(
+    (s) => (s.imageQuality || 'full') === 'preview' && s.pickedVariantIdx != null
+  ).length;
+
+
   const staleReason = (() => {
     if (!compileStale) return '';
     const reasons = [];
@@ -123,10 +131,20 @@ export default function CompileStage({ workflow: w, onBack, onChange, onNavigate
           </div>
         </div>
 
+        {previewCount > 0 && (
+          <div className="settings-hint" style={{ marginTop: 8 }}>
+            {previewCount} scene{previewCount === 1 ? ' is' : 's are'} at preview
+            quality — compile will use them as-is. To get full-quality renders,
+            click <strong>✨ Upgrade picks to full quality</strong> on the Review stage
+            before compiling.
+          </div>
+        )}
+
         {isCompileDone(w) && w.outputUrl && (
           <video controls src={w.outputUrl} className="preview" />
         )}
       </section>
+
 
       {error && <div className="error">{error}</div>}
 
@@ -171,8 +189,8 @@ export default function CompileStage({ workflow: w, onBack, onChange, onNavigate
               <a className="btn-link" href={w.outputUrl} download={`${w.id}.mp4`}>
                 ⬇ Download mp4
               </a>
-              <button className="secondary" onClick={() => onNavigate('upload')} disabled={busy || isRendering}>
-                Next: Upload →
+              <button className="secondary" onClick={() => onNavigate('music')} disabled={busy || isRendering}>
+                Next: Music →
               </button>
             </>
           ) : (

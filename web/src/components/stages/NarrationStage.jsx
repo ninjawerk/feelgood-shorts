@@ -3,6 +3,29 @@ import { api } from '../../api.js';
 import StageNav from '../StageNav.jsx';
 import { isNarrationStale } from '../../stages.js';
 
+// Mood no longer affects narration speed — CosyVoice 2 handles emotional
+// inflection via per-mood instruction prompts ("speak in a sad tone…"),
+// so layering a speed multiplier on top was redundant and fought the
+// model's own cadence. We still slow the last two beats slightly for
+// narrative payoff (position-based, not mood-based).
+const MOOD_BADGE = {
+  sad: { color: '#7a9cd9', label: '😢 sad' },
+  tender: { color: '#d99cbb', label: '🤍 tender' },
+  awe: { color: '#a99cd9', label: '✨ awe' },
+  tense: { color: '#d9a07a', label: '⚡ tense' },
+  hopeful: { color: '#9cd9a0', label: '🌅 hopeful' },
+  neutral: { color: '#a8aebb', label: '· neutral' },
+  excited: { color: '#f5c542', label: '🔥 excited' },
+  triumphant: { color: '#e9b04a', label: '🏆 triumphant' },
+};
+
+function effectiveSceneSpeed(_mood, sceneIdx, totalScenes, baseSpeed) {
+  let posMult = 1.0;
+  if (sceneIdx === totalScenes - 1) posMult = 0.88;
+  else if (sceneIdx === totalScenes - 2) posMult = 0.94;
+  return Math.max(0.55, Math.min(1.75, (baseSpeed || 1.0) * posMult));
+}
+
 /**
  * Wizard stage 3: review and edit the narration transcript. Voice and
  * speed live here too. Per-scene audio preview by clicking ▶. Re-narrate
@@ -12,6 +35,11 @@ import { isNarrationStale } from '../../stages.js';
 export default function NarrationStage({ workflow: w, onBack, onChange, onNavigate }) {
   const [scenes, setScenes] = useState(() => [...(w.storyScenes || [])]);
   const [voice, setVoice] = useState(w.voiceSettings?.voice || '');
+  // Slider position falls back to the GLOBAL TTS_BASE_SPEED when there's
+  // no per-workflow override — that way it shows the speed narration will
+  // actually run at, not a misleading 1.00× while the engine uses 1.5×.
+  // baseSpeed is fetched from the server below.
+  const [baseSpeed, setBaseSpeed] = useState(1.0);
   const [speed, setSpeed] = useState(w.voiceSettings?.speed || 1.0);
   const [voices, setVoices] = useState([]);
   const [provider, setProvider] = useState('');
@@ -27,13 +55,20 @@ export default function NarrationStage({ workflow: w, onBack, onChange, onNaviga
   useEffect(() => {
     setScenes([...(w.storyScenes || [])]);
     setVoice(w.voiceSettings?.voice || '');
-    setSpeed(w.voiceSettings?.speed || 1.0);
-  }, [w.id, (w.storyScenes || []).length]);
+    // Show the effective speed: per-workflow override if set, else global default.
+    setSpeed(w.voiceSettings?.speed || baseSpeed);
+  }, [w.id, (w.storyScenes || []).length, baseSpeed]);
 
   useEffect(() => {
     api.listVoices().then((r) => {
       setVoices(r.voices || []);
       setProvider(r.provider || '');
+      if (typeof r.baseSpeed === 'number' && r.baseSpeed > 0) {
+        setBaseSpeed(r.baseSpeed);
+        // If the user hasn't set an override, snap the slider to the new
+        // base speed so the displayed value matches what TTS actually uses.
+        if (!w.voiceSettings?.speed) setSpeed(r.baseSpeed);
+      }
     }).catch(() => {});
   }, []);
 
@@ -47,7 +82,19 @@ export default function NarrationStage({ workflow: w, onBack, onChange, onNaviga
     try {
       await api.patchWorkflow(w.id, {
         storyScenes: scenes,
-        voiceSettings: { voice: voice || null, speed: speed || null },
+        // When the slider matches the global base speed (or is 1.0), save
+        // null so this workflow inherits the global TTS_BASE_SPEED + mood
+        // multipliers. Only deliberate slider drags away from the default
+        // produce a per-workflow override.
+        voiceSettings: {
+          voice: voice || null,
+          speed:
+            !speed ||
+            Math.abs(speed - baseSpeed) < 0.001 ||
+            Math.abs(speed - 1.0) < 0.001
+              ? null
+              : speed,
+        },
       });
       await onChange();
       setSaved(true);
@@ -124,6 +171,22 @@ export default function NarrationStage({ workflow: w, onBack, onChange, onNaviga
     try {
       await saveDraft();
       await api.rerenderAudio(w.id);
+      await onChange();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Re-narrate a single scene. Faster than the full loop and lets the
+  // user iterate per-scene without nuking the rest of the audio.
+  const reNarrateScene = async (i) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await saveDraft();
+      await api.rerenderSceneAudio(w.id, i);
       await onChange();
     } catch (err) {
       setError(err.message);
@@ -221,7 +284,10 @@ export default function NarrationStage({ workflow: w, onBack, onChange, onNaviga
             )}
           </label>
           <label className="block-label">
-            Speed
+            Speed{' '}
+            <span className="hint">
+              (base — mood + position multipliers stack on top per scene)
+            </span>
             <div className="speed-row">
               <input
                 type="range"
@@ -232,7 +298,14 @@ export default function NarrationStage({ workflow: w, onBack, onChange, onNaviga
                 onChange={(e) => setSpeed(parseFloat(e.target.value))}
                 onMouseUp={() => saveDraft()}
               />
-              <span className="speed-value">{speed.toFixed(2)}×</span>
+              <span className="speed-value">
+                {speed.toFixed(2)}×
+                {Math.abs(speed - baseSpeed) < 0.001 && (
+                  <span className="hint" style={{ marginLeft: 6, fontSize: 11 }}>
+                    (global default)
+                  </span>
+                )}
+              </span>
             </div>
           </label>
         </div>
@@ -246,6 +319,12 @@ export default function NarrationStage({ workflow: w, onBack, onChange, onNaviga
         <div className="scene-rows">
           {scenes.map((s, i) => {
             const clip = (w.clips || []).find((c) => c.index === i);
+            const mood = (s.mood || 'neutral').toLowerCase();
+            const badge = MOOD_BADGE[mood] || MOOD_BADGE.neutral;
+            // Use the per-workflow override if set; otherwise the global baseSpeed.
+            const effBase = w.voiceSettings?.speed || baseSpeed;
+            const sceneSpeed = effectiveSceneSpeed(mood, i, scenes.length, effBase);
+            const isRendering = w.status === 'rendering';
             return (
               <div key={i} className="scene-row">
                 <div className="scene-row-media">
@@ -258,13 +337,42 @@ export default function NarrationStage({ workflow: w, onBack, onChange, onNaviga
                     type="button"
                     className="secondary scene-audio-btn"
                     onClick={() => onPlayScene(i)}
+                    disabled={!s.narrated}
+                    title={s.narrated ? 'Play this scene\'s narration' : 'Scene has not been narrated yet'}
                   >
                     {playingSceneIdx === i ? '◼ Stop' : '▶ Play audio'}
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary scene-audio-btn"
+                    onClick={() => reNarrateScene(i)}
+                    disabled={busy || isRendering}
+                    title={s.narrated ? 'Re-record just this scene' : 'Record narration for this scene'}
+                  >
+                    {s.narrated ? '🔁 Re-narrate' : '🎤 Narrate'}
                   </button>
                 </div>
                 <div className="scene-row-body">
                   <div className="scene-row-head">
                     <span className="story-scene-num">{i + 1}</span>
+                    <span
+                      className={`scene-narrated-badge ${s.narrated ? 'narrated' : 'not-narrated'}`}
+                      title={s.narrated ? 'Audio file exists on disk' : 'No audio yet — click Narrate to generate'}
+                    >
+                      {s.narrated ? '✓ narrated' : '○ not narrated'}
+                    </span>
+                    <span
+                      className="mood-badge"
+                      style={{
+                        color: badge.color,
+                        borderColor: badge.color + '66',
+                        background: badge.color + '14',
+                      }}
+                      title={`Mood: ${mood} (shapes inflection via CosyVoice instruction). Speed: ${sceneSpeed.toFixed(2)}× (position-based — last two beats slow slightly for payoff).`}
+                    >
+                      {badge.label}
+                    </span>
+                    <span className="mood-speed">{sceneSpeed.toFixed(2)}×</span>
                   </div>
                   <label className="block-label">
                     🎤 Narration

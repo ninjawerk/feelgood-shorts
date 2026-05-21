@@ -17,6 +17,15 @@ export default function ReviewStage({ workflow: w, onBack, onChange, onNavigate 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
   const [pendingRegen, setPendingRegen] = useState(() => new Set());
+  // Enlarged-image modal state. Click any review card's image to see it
+  // at full size; click outside, the close button, or Esc to dismiss.
+  const [enlarged, setEnlarged] = useState(null); // { sceneIndex, src }
+  useEffect(() => {
+    if (!enlarged) return;
+    const onKey = (e) => { if (e.key === 'Escape') setEnlarged(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [enlarged]);
   const carouselRef = useRef(null);
   const cardRefs = useRef({});
 
@@ -172,7 +181,7 @@ export default function ReviewStage({ workflow: w, onBack, onChange, onNavigate 
             const isFull = s.imageQuality === 'full' || (!isPicked && !!s.imageBuiltFromPrompt);
             const thumbUrl = isPicked || s.imageBuiltFromPrompt
               ? `/api/workflows/${w.id}/scene-image/${i}?v=${encodeURIComponent(
-                  s.pickedAt || w.imagesUpdatedAt || ''
+                  `${s.pickedAt || ''}-${w.imagesUpdatedAt || ''}`
                 )}`
               : null;
             return (
@@ -225,7 +234,13 @@ export default function ReviewStage({ workflow: w, onBack, onChange, onNavigate 
                 >
                   <div className="review-card-image">
                     {thumbUrl ? (
-                      <img src={thumbUrl} alt={`Scene ${i + 1}`} />
+                      <img
+                        src={thumbUrl}
+                        alt={`Scene ${i + 1}`}
+                        onClick={() => setEnlarged({ sceneIndex: i, src: thumbUrl })}
+                        style={{ cursor: 'zoom-in' }}
+                        title="Click to enlarge"
+                      />
                     ) : (
                       <div className="review-card-empty">No image picked yet</div>
                     )}
@@ -322,6 +337,42 @@ export default function ReviewStage({ workflow: w, onBack, onChange, onNavigate 
           </button>
         </div>
       </div>
+
+      {/* Enlarged image overlay. Same modal pattern as the variant-picker
+          in the Images stage — click image → modal pops with the full-size
+          render. Click backdrop / Esc / × to dismiss. */}
+      {enlarged && (
+        <div
+          className="variant-modal-backdrop"
+          onClick={() => setEnlarged(null)}
+        >
+          <div className="variant-modal" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              className="variant-modal-close"
+              onClick={() => setEnlarged(null)}
+              title="Close (Esc)"
+            >
+              ✕
+            </button>
+            <img
+              className="variant-modal-img"
+              src={enlarged.src}
+              alt={`Scene ${enlarged.sceneIndex + 1}`}
+            />
+            <div className="variant-modal-meta">
+              <div className="variant-modal-title">
+                Scene {enlarged.sceneIndex + 1}
+              </div>
+              <div className="variant-modal-actions">
+                <button className="secondary" onClick={() => setEnlarged(null)}>
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

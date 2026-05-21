@@ -1,10 +1,12 @@
 import React from 'react';
+import TtsStatusBadge from './TtsStatusBadge.jsx';
 
 export default function Sidebar({
   profiles,
   activeProfileId,
   view,
   workflowCount,
+  longCount = 0,
   failedCount,
   onSelectProfile,
   onNavigate,
@@ -51,9 +53,31 @@ export default function Sidebar({
               onClick={() => onNavigate({ page: 'workflows' })}
             >
               <span className="sidebar-link-emoji">🎬</span>
-              <span className="sidebar-link-label">Workflows</span>
+              <span className="sidebar-link-label">Shorts</span>
               {workflowCount > 0 && <span className="sidebar-count">{workflowCount}</span>}
               {failedCount > 0 && <span className="sidebar-count failed">{failedCount}⚠</span>}
+            </li>
+            <li
+              className={`sidebar-link ${isActive('workflows-long') ? 'active' : ''}`}
+              onClick={() => onNavigate({ page: 'workflows-long' })}
+            >
+              <span className="sidebar-link-emoji">🎙</span>
+              <span className="sidebar-link-label">Long-form</span>
+              {longCount > 0 && <span className="sidebar-count">{longCount}</span>}
+            </li>
+            <li
+              className={`sidebar-link ${isActive('analytics') ? 'active' : ''}`}
+              onClick={() => onNavigate({ page: 'analytics' })}
+            >
+              <span className="sidebar-link-emoji">📊</span>
+              <span className="sidebar-link-label">Analytics</span>
+            </li>
+            <li
+              className={`sidebar-link ${isActive('voice') ? 'active' : ''}`}
+              onClick={() => onNavigate({ page: 'voice' })}
+            >
+              <span className="sidebar-link-emoji">🎤</span>
+              <span className="sidebar-link-label">Voice Studio</span>
             </li>
             <li
               className={`sidebar-link ${isActive('settings') ? 'active' : ''}`}
@@ -66,6 +90,9 @@ export default function Sidebar({
         </nav>
       )}
 
+      <div className="sidebar-footer">
+        <TtsStatusBadge />
+      </div>
     </aside>
   );
 }

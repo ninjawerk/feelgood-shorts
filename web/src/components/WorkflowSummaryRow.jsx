@@ -63,10 +63,12 @@ export default function WorkflowSummaryRow({ workflow: w, onClick }) {
             const c = w.clips?.find((x) => x.index === i);
             let src = null;
             if (s && typeof s.pickedVariantIdx === 'number') {
-              src = `/api/workflows/${w.id}/scene-variant/${i}/${s.pickedVariantIdx}`;
+              const pickedSeed =
+                (s.variants || []).find((v) => v.index === s.pickedVariantIdx)?.seed || '';
+              src = `/api/workflows/${w.id}/scene-variant/${i}/${s.pickedVariantIdx}?v=${pickedSeed}`;
             } else if (s?.imageBuiltFromPrompt) {
               src = `/api/workflows/${w.id}/scene-image/${i}?v=${encodeURIComponent(
-                s.pickedAt || w.imagesUpdatedAt || ''
+                `${s.pickedAt || ''}-${w.imagesUpdatedAt || ''}`
               )}`;
             } else if (c?.thumbUrl) {
               src = c.thumbUrl;

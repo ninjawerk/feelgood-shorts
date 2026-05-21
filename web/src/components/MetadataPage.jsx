@@ -25,11 +25,33 @@ export default function MetadataPage({ workflow, profiles, onBack, onChange, onN
   const [description, setDescription] = useState(meta.description || '');
   const [tagsCsv, setTagsCsv] = useState((meta.tags || []).join(', '));
   const [privacy, setPrivacy] = useState(meta.privacyStatus || 'private');
+  const [firstComment, setFirstComment] = useState(meta.firstComment || '');
   const [saving, setSaving] = useState(false);
   const [savedAt, setSavedAt] = useState(null);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState(null);
+  const [analytics, setAnalytics] = useState(null);
+  const [analyticsErr, setAnalyticsErr] = useState(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const lastSyncedId = useRef('');
+
+  // Fetch lifetime stats once a video has been uploaded. Re-fetches when
+  // videoId changes (e.g. after a re-upload).
+  useEffect(() => {
+    const videoId = workflow.youtube?.videoId;
+    if (!videoId) {
+      setAnalytics(null);
+      setAnalyticsErr(null);
+      return;
+    }
+    setAnalyticsLoading(true);
+    setAnalyticsErr(null);
+    api
+      .workflowAnalytics(workflow.id, { days: 90 })
+      .then((d) => setAnalytics(d))
+      .catch((e) => setAnalyticsErr(e.message))
+      .finally(() => setAnalyticsLoading(false));
+  }, [workflow.id, workflow.youtube?.videoId]);
 
   // Pull fresh metadata in when the underlying workflow changes (e.g. user
   // navigated directly to this page or backend re-derived defaults).
@@ -40,6 +62,7 @@ export default function MetadataPage({ workflow, profiles, onBack, onChange, onN
     setDescription(workflow.metadata?.description || '');
     setTagsCsv((workflow.metadata?.tags || []).join(', '));
     setPrivacy(workflow.metadata?.privacyStatus || 'private');
+    setFirstComment(workflow.metadata?.firstComment || '');
   }, [workflow.id]);
 
   const assignedProfile = profiles.find((p) => p.id === workflow.profileId) || null;
@@ -55,6 +78,7 @@ export default function MetadataPage({ workflow, profiles, onBack, onChange, onN
           description,
           tags: tagsCsv.split(',').map((t) => t.trim()).filter(Boolean),
           privacyStatus: privacy,
+          firstComment,
           ...extra,
         },
       });
@@ -159,6 +183,85 @@ export default function MetadataPage({ workflow, profiles, onBack, onChange, onN
               ▶ Already uploaded — {workflow.youtube.privacyStatus} — {workflow.youtube.videoId}
             </a>
           )}
+
+          {workflow.youtube?.firstComment?.status === 'posted' && (
+            <div className="yt-badge first-comment-posted">
+              💬 First comment posted — remember to pin it in YT Studio
+            </div>
+          )}
+          {workflow.youtube?.firstComment?.status === 'failed' && (
+            <div className="yt-badge first-comment-failed">
+              ⚠ First comment didn't post: {workflow.youtube.firstComment.error}
+            </div>
+          )}
+
+          {workflow.youtube?.status === 'uploaded' && (
+            <div className="analytics-panel">
+              <div className="analytics-head">
+                📊 Performance{' '}
+                <span className="hint">({analytics?.period?.days || 90} d)</span>
+              </div>
+              {analyticsLoading && <div className="hint">Loading…</div>}
+              {analyticsErr && (
+                <div className="analytics-error">
+                  {analyticsErr.includes('not granted') ? (
+                    <>
+                      Analytics scope not yet authorised. Disconnect and
+                      reconnect this channel in Settings to grant access.
+                    </>
+                  ) : (
+                    <>⚠ {analyticsErr}</>
+                  )}
+                </div>
+              )}
+              {analytics && !analyticsLoading && !analyticsErr && (
+                <div className="analytics-grid">
+                  <div className="analytics-cell">
+                    <div className="analytics-value">{analytics.views.toLocaleString()}</div>
+                    <div className="analytics-label">views</div>
+                  </div>
+                  <div className="analytics-cell">
+                    <div className="analytics-value">
+                      {Math.round(analytics.watchMinutes).toLocaleString()}
+                    </div>
+                    <div className="analytics-label">watch min</div>
+                  </div>
+                  <div className="analytics-cell">
+                    <div className="analytics-value">
+                      {Math.round(analytics.avgViewDuration)}s
+                    </div>
+                    <div className="analytics-label">avg view</div>
+                  </div>
+                  <div className="analytics-cell">
+                    <div className="analytics-value">
+                      {analytics.avgViewPercentage.toFixed(0)}%
+                    </div>
+                    <div className="analytics-label">avg view %</div>
+                  </div>
+                  <div className="analytics-cell">
+                    <div className="analytics-value analytics-pos">
+                      +{analytics.subscribersGained}
+                    </div>
+                    <div className="analytics-label">subs gained</div>
+                  </div>
+                  <div className="analytics-cell">
+                    <div className="analytics-value">
+                      {analytics.likes.toLocaleString()}
+                    </div>
+                    <div className="analytics-label">likes</div>
+                  </div>
+                  <div className="analytics-cell">
+                    <div className="analytics-value">{analytics.comments}</div>
+                    <div className="analytics-label">comments</div>
+                  </div>
+                  <div className="analytics-cell">
+                    <div className="analytics-value">{analytics.shares}</div>
+                    <div className="analytics-label">shares</div>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </aside>
 
         <section className="upload-form">
@@ -206,6 +309,22 @@ export default function MetadataPage({ workflow, profiles, onBack, onChange, onN
           </label>
 
           <label className="block-label">
+            First comment{' '}
+            <span className="hint">
+              {firstComment.length}/1000 · auto-posted after upload · pin
+              manually in YT Studio
+            </span>
+            <textarea
+              rows={5}
+              value={firstComment}
+              maxLength={1000}
+              onChange={(e) => setFirstComment(e.target.value)}
+              onBlur={() => save()}
+              placeholder="A question that invites a reply + soft subscribe pitch"
+            />
+          </label>
+
+          <label className="block-label">
             Tags <span className="hint">{tags.length} tags · comma-separated</span>
             <input
               type="text"
@@ -232,8 +351,11 @@ export default function MetadataPage({ workflow, profiles, onBack, onChange, onN
             <div className="thumbnail-picker">
               {(workflow.storyScenes || []).map((s, i) => {
                 const picked = i === thumbnailIdx;
+                // Cache-bust on the LATEST of pickedAt + imagesUpdatedAt so
+                // an upgrade-to-full / re-roll (which bumps imagesUpdatedAt
+                // but not pickedAt) still invalidates the browser cache.
                 const src = `/api/workflows/${workflow.id}/scene-image/${i}?v=${encodeURIComponent(
-                  s.pickedAt || workflow.imagesUpdatedAt || ''
+                  `${s.pickedAt || ''}-${workflow.imagesUpdatedAt || ''}`
                 )}`;
                 return (
                   <button

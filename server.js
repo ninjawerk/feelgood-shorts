@@ -5,6 +5,20 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
+import { spawn as spawnChild } from 'node:child_process';
+import {
+  startCosyVoiceManager,
+  stopCosyVoiceManager,
+  getStatus as getCosyVoiceStatus,
+} from './src/cosyvoice-manager.js';
+import {
+  seedPremadeVoices,
+  listVoices as listLibraryVoices,
+  selectVoice as selectLibraryVoice,
+  addCustomVoice,
+  removeCustomVoice,
+  VOICES_DIR_PATH,
+} from './src/voice-library.js';
 
 function shortHash(s) {
   return crypto.createHash('md5').update(String(s || '')).digest('hex').slice(0, 8);
@@ -122,6 +136,10 @@ import {
   listProfiles,
   deleteProfile,
   migrateLegacyToken,
+  fetchChannelAnalytics,
+  fetchTopVideos,
+  fetchVideoAnalytics,
+  fetchVideoMetadataBatch,
 } from './src/youtube.js';
 import { updateProfile, migrateProfileConfigs } from './src/profiles.js';
 
@@ -158,6 +176,7 @@ app.post('/api/workflows', async (req, res) => {
       prompt: req.body?.prompt,
       manualCandidates: req.body?.manualCandidates,
       sourceMode: req.body?.sourceMode,
+      videoMode: req.body?.videoMode,
     });
     res.json(toClient(w));
   } catch (err) {
@@ -339,6 +358,10 @@ async function listEdgeVoices() {
 
 app.get('/api/tts/voices', async (req, res) => {
   const provider = getTtsProvider();
+  // Global base speed — UI displays this as the slider position when a
+  // workflow has no per-workflow override. Keep in sync with the default
+  // in src/story.js sceneTtsSpeed.
+  const baseSpeed = parseFloat(process.env.TTS_BASE_SPEED || '1.0');
   // For 'edge', list voices dynamically so newly-added or renamed voices
   // are reflected without a code change. ?all=1 returns every language;
   // default is English-only because that's what 99% of users want.
@@ -347,12 +370,131 @@ app.get('/api/tts/voices', async (req, res) => {
       const all = await listEdgeVoices();
       const includeAll = String(req.query.all || '') === '1';
       const filtered = includeAll ? all : all.filter((v) => v.english);
-      return res.json({ provider, voices: filtered, total: all.length });
+      return res.json({ provider, baseSpeed, voices: filtered, total: all.length });
     } catch (err) {
-      return res.status(500).json({ provider, voices: [], error: err.message });
+      return res.status(500).json({ provider, baseSpeed, voices: [], error: err.message });
     }
   }
-  res.json({ provider, voices: VOICE_LIBRARY[provider] || [] });
+  res.json({ provider, baseSpeed, voices: VOICE_LIBRARY[provider] || [] });
+});
+
+/**
+ * Status of the active TTS provider. Returns provider + (for cosyvoice)
+ * full health state of the managed child process: running, model loaded,
+ * reference voice loaded, etc. The UI uses this for the header badge +
+ * Settings page status block.
+ */
+app.get('/api/tts/status', (_req, res) => {
+  const provider = getTtsProvider();
+  const baseSpeed = parseFloat(process.env.TTS_BASE_SPEED || '1.0');
+  const cosyvoice = getCosyVoiceStatus();
+  const fish = {
+    enabled: provider === 'fish' || provider === 'fish-audio',
+    hasApiKey: !!process.env.FISH_AUDIO_API_KEY,
+    model: process.env.FISH_AUDIO_MODEL || 's2-pro',
+  };
+  const elevenlabs = {
+    enabled: ['elevenlabs', 'eleven', '11labs'].includes(provider),
+    hasApiKey: !!process.env.ELEVENLABS_API_KEY,
+    voiceId: process.env.ELEVENLABS_VOICE_ID || null,
+    model: process.env.ELEVENLABS_MODEL_ID || 'eleven_turbo_v2_5',
+  };
+  res.json({ provider, baseSpeed, cosyvoice, fish, elevenlabs });
+});
+
+// ── Voice library ───────────────────────────────────────────────────────
+// CosyVoice "voices" are reference clips on disk. List/select/preview/
+// upload/delete via these endpoints; the active selection is honoured by
+// every TTS call automatically (src/sources/tts.js → getActiveVoice).
+
+app.get('/api/voices', async (_req, res) => {
+  try {
+    res.json(await listLibraryVoices());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/voices/select', async (req, res) => {
+  try {
+    const id = String(req.body?.id || '').trim();
+    if (!id) return res.status(400).json({ error: 'id required' });
+    res.json(await selectLibraryVoice(id));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/voices/upload', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'no file' });
+    const src = req.file.path;
+    const origName = req.file.originalname || 'voice.wav';
+    fs.mkdirSync(VOICES_DIR_PATH, { recursive: true });
+    const stem = path.basename(origName, path.extname(origName))
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .slice(0, 40) || 'voice';
+    const id = `${stem}-${shortHash(src + Date.now())}`;
+    const wavPath = path.join(VOICES_DIR_PATH, `${id}.wav`);
+
+    // Optional pitch shift via ffmpeg's asetrate trick. semitones ∈ [-12, 12];
+    // 0 = no shift. asetrate plays the audio at a different sample rate
+    // (which shifts pitch + speeds up), atempo restores duration without
+    // touching pitch, and aresample lands us at 16kHz mono PCM that
+    // CosyVoice expects.
+    const semitones = Math.max(-12, Math.min(12, Number(req.body?.pitchSemitones) || 0));
+    const ratio = Math.pow(2, semitones / 12);
+    const filter =
+      semitones === 0
+        ? null
+        : `asetrate=44100*${ratio.toFixed(6)},atempo=${(1 / ratio).toFixed(6)},aresample=16000`;
+
+    await new Promise((resolve, reject) => {
+      const args = ['-y', '-i', src];
+      if (filter) {
+        // Force input to 44100 mono so the asetrate ratio is predictable.
+        args.push('-ar', '44100', '-ac', '1', '-af', filter);
+      }
+      args.push('-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', wavPath);
+      const p = spawnChild('ffmpeg', args);
+      let stderr = '';
+      p.stderr.on('data', (d) => (stderr += d.toString()));
+      p.on('close', (code) =>
+        code === 0 ? resolve() : reject(new Error(`ffmpeg ${code}: ${stderr.slice(-200)}`))
+      );
+    });
+    fs.rmSync(src, { force: true });
+    const label = String(req.body?.label || origName).slice(0, 80);
+    const description = String(req.body?.description || 'Uploaded clip').slice(0, 200);
+    const refText = String(req.body?.refText || '').slice(0, 1000);
+    await addCustomVoice({ id, label, description, path: wavPath, refText });
+    res.json({
+      id, label, description,
+      path: wavPath,
+      url: `/voices/${id}.wav`,
+      pitchSemitones: semitones,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/voices/:id', async (req, res) => {
+  try {
+    res.json(await removeCustomVoice(req.params.id));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Static handler for reference clips so the UI can <audio src="…">. The
+// path on disk is data/voices/<id>.wav.
+app.get('/voices/:name', (req, res) => {
+  const safe = path.basename(req.params.name);
+  const p = path.join(VOICES_DIR_PATH, safe);
+  if (!fs.existsSync(p)) return res.status(404).end();
+  res.sendFile(p);
 });
 
 // Short sample phrase chosen to exercise vowels, sibilants, and a proper
@@ -406,7 +548,14 @@ app.post('/api/workflows/:id/rerender-scene', async (req, res) => {
 
 app.post('/api/workflows/:id/rerender-audio', async (req, res) => {
   try {
-    const w = await rerenderStoryAudio(req.params.id);
+    // Optional sceneIndex in body → re-narrate just that one scene.
+    // Omit/null → re-narrate every scene.
+    const sceneIndex =
+      typeof req.body?.sceneIndex === 'number' ? req.body.sceneIndex : null;
+    const w = await rerenderStoryAudio(
+      req.params.id,
+      sceneIndex !== null ? { sceneIndex } : {}
+    );
     res.json(toClient(w));
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -597,6 +746,317 @@ app.delete('/api/profiles/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
+// ── Analytics ─────────────────────────────────────────────────────────
+// Per-profile (channel-wide) + per-workflow (single video).
+// Requires the yt-analytics.readonly scope — disconnect & reconnect the
+// channel in Settings if a 403 surfaces.
+
+app.get('/api/profiles/:id/analytics', async (req, res) => {
+  try {
+    const days = Math.max(1, Math.min(730, parseInt(req.query.days || '28', 10)));
+    const max = Math.max(1, Math.min(50, parseInt(req.query.topN || '10', 10)));
+    const [summary, top] = await Promise.all([
+      fetchChannelAnalytics(req.params.id, { days }),
+      fetchTopVideos(req.params.id, { days, max }),
+    ]);
+    res.json({ summary, top });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Channel analytics + per-video stats + workflow-attribution join.
+// Powers the standalone Analytics dashboard. Per-video calls run in
+// parallel because YT Analytics has a generous quota (180k req/day).
+// Concatenated narration audio for the bgm preview player.
+// Builds (or returns the cached) data/workflows/<id>/_preview-narration.mp3
+// by ffmpeg-concat'ing the per-scene mp3s. Rebuilt when narrationUpdatedAt
+// bumps so edits to the script flow through.
+app.get('/api/workflows/:id/narration-audio', async (req, res) => {
+  try {
+    const { spawn } = await import('node:child_process');
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).end();
+    const scenes = w.storyScenes || [];
+    if (!scenes.length) return res.status(400).json({ error: 'no scenes' });
+    const dir = path.resolve('data/workflows', w.id);
+    const outPath = path.join(dir, '_preview-narration.mp3');
+    // Cache invalidation: bust when narrationUpdatedAt is newer.
+    let needsRebuild = !fs.existsSync(outPath);
+    if (!needsRebuild && w.narrationUpdatedAt) {
+      const st = fs.statSync(outPath);
+      if (new Date(w.narrationUpdatedAt).getTime() > st.mtimeMs) {
+        needsRebuild = true;
+      }
+    }
+    if (needsRebuild) {
+      const listPath = path.join(dir, '_preview-narration-list.txt');
+      const lines = [];
+      for (let i = 0; i < scenes.length; i++) {
+        const ap = path.join(dir, `scene-${i}.mp3`);
+        if (fs.existsSync(ap)) {
+          lines.push(`file '${ap.replace(/'/g, "'\\''")}'`);
+        }
+      }
+      if (lines.length === 0) {
+        return res.status(400).json({ error: 'no narration audio on disk' });
+      }
+      fs.writeFileSync(listPath, lines.join('\n') + '\n');
+      await new Promise((resolve, reject) => {
+        const p = spawn('ffmpeg', [
+          '-y',
+          '-f', 'concat',
+          '-safe', '0',
+          '-i', listPath,
+          '-c:a', 'libmp3lame',
+          '-b:a', '160k',
+          '-ar', '48000',
+          '-ac', '2',
+          outPath,
+        ]);
+        let err = '';
+        p.stderr.on('data', (d) => (err += d.toString()));
+        p.on('error', reject);
+        p.on('close', (code) =>
+          code === 0
+            ? resolve()
+            : reject(new Error(`ffmpeg ${code}: ${err.slice(-200)}`))
+        );
+      });
+      fs.rmSync(listPath, { force: true });
+    }
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Cache-Control', 'no-cache');
+    fs.createReadStream(outPath).pipe(res);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Background-music library — sits in data/music/ as plain audio files.
+const MUSIC_DIR = path.resolve('data/music');
+
+app.get('/api/music', (_req, res) => {
+  try {
+    fs.mkdirSync(MUSIC_DIR, { recursive: true });
+    const files = fs
+      .readdirSync(MUSIC_DIR)
+      .filter((f) => /\.(mp3|m4a|wav|ogg|aac|flac)$/i.test(f))
+      .map((name) => {
+        const full = path.join(MUSIC_DIR, name);
+        const st = fs.statSync(full);
+        return {
+          name,
+          path: full,
+          sizeKb: Math.round(st.size / 1024),
+          url: `/music/${encodeURIComponent(name)}`,
+        };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    res.json(files);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/music/:name', (req, res) => {
+  const safe = path.basename(req.params.name);
+  const p = path.join(MUSIC_DIR, safe);
+  if (!fs.existsSync(p)) return res.status(404).end();
+  res.sendFile(p);
+});
+
+// Upload a music file via multipart form. Single file per request.
+app.post('/api/music/upload', upload.single('file'), async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ error: 'no file' });
+    const src = req.file.path;
+    const origName = req.file.originalname || 'track.mp3';
+    const ext = (path.extname(origName) || '.mp3').toLowerCase();
+    fs.mkdirSync(MUSIC_DIR, { recursive: true });
+    // Make filename collision-safe by appending a hash if it exists.
+    let safeName = origName.replace(/[/\\]/g, '_');
+    let dest = path.join(MUSIC_DIR, safeName);
+    if (fs.existsSync(dest)) {
+      const stem = path.basename(safeName, ext);
+      safeName = `${stem}-${shortHash(src + Date.now())}${ext}`;
+      dest = path.join(MUSIC_DIR, safeName);
+    }
+    fs.copyFileSync(src, dest);
+    fs.rmSync(src, { force: true });
+    res.json({
+      name: safeName,
+      path: dest,
+      url: `/music/${encodeURIComponent(safeName)}`,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/api/music/:name', (req, res) => {
+  const safe = path.basename(req.params.name);
+  const p = path.join(MUSIC_DIR, safe);
+  if (fs.existsSync(p)) fs.rmSync(p);
+  res.json({ ok: true });
+});
+
+app.get('/api/profiles/:id/dashboard', async (req, res) => {
+  try {
+    const profileId = req.params.id;
+    const days = Math.max(1, Math.min(730, parseInt(req.query.days || '28', 10)));
+    const [channel, top, allWorkflows] = await Promise.all([
+      fetchChannelAnalytics(profileId, { days }),
+      fetchTopVideos(profileId, { days, max: 50 }),
+      listWorkflows(),
+    ]);
+    // Pull video titles for everything in the analytics response so we
+    // can both display them and fall back to title-based matching when
+    // stored workflow.youtube.videoId is stale (which happens whenever
+    // the user re-uploads — YT mints a new videoId each time).
+    const videoIds = top.map((r) => r.videoId);
+    const metaMap = await fetchVideoMetadataBatch(profileId, videoIds).catch(
+      () => new Map()
+    );
+    // Two indexes: exact videoId match (preferred) + normalised-title match.
+    const byVideoId = new Map();
+    const byTitle = new Map();
+    const normTitle = (s) =>
+      String(s || '')
+        .toLowerCase()
+        .replace(/#\w+/g, '')
+        .replace(/[^\w\s]/g, '')
+        .split(/\s+/)
+        .filter(Boolean)
+        .slice(0, 6)
+        .join(' ');
+    for (const w of allWorkflows) {
+      const vid = w?.youtube?.videoId;
+      if (vid) byVideoId.set(vid, w);
+      const title = w?.metadata?.title || w?.storyContext?.title || '';
+      const key = normTitle(title);
+      if (key && !byTitle.has(key)) byTitle.set(key, w);
+    }
+    const videos = top.map((row) => {
+      const m = metaMap.get(row.videoId) || {};
+      let w = byVideoId.get(row.videoId);
+      let matchedBy = w ? 'videoId' : null;
+      if (!w && m.title) {
+        const tw = byTitle.get(normTitle(m.title));
+        if (tw) {
+          w = tw;
+          matchedBy = 'title';
+        }
+      }
+      // Theme inference: prefer the actual YT title (which is what the
+      // audience saw), fall back to the workflow's stored title.
+      const themeFromTitle = inferTheme(m.title || w?.metadata?.title || '');
+      row = {
+        ...row,
+        ytTitle: m.title || null,
+        publishedAt: m.publishedAt || null,
+        thumbnail: m.thumbnail || null,
+        themeFromTitle,
+        matchedBy,
+      };
+      let attribution = null;
+      if (w) {
+        const scenes = w.storyScenes || [];
+        const moodCounts = {};
+        for (const s of scenes) {
+          const m = (s.mood || 'neutral').toLowerCase();
+          moodCounts[m] = (moodCounts[m] || 0) + 1;
+        }
+        // Infer story shape from the prompt / structure: explainers tend
+        // to start with "In ..." / "There is ..." and have neutral-heavy
+        // mood distributions; narratives have a clearer arc.
+        const promptStart = (w.prompt || '').slice(0, 80).toLowerCase();
+        const totalScenes = scenes.length || 1;
+        const moodVariety = Object.keys(moodCounts).length;
+        const isExplainer =
+          moodVariety <= 3 &&
+          (promptStart.includes('there is') ||
+            promptStart.includes('in japan') ||
+            promptStart.includes('in every') ||
+            promptStart.includes('the ') ||
+            (moodCounts.neutral || 0) / totalScenes > 0.4);
+        attribution = {
+          workflowId: w.id,
+          title: (w.metadata?.title || '').slice(0, 100),
+          uploadedAt: w.youtube?.uploadedAt || null,
+          voice: w.voiceSettings?.voice || null,
+          baseSpeed: w.voiceSettings?.speed || null,
+          sceneCount: scenes.length,
+          totalDurationSec: scenes.reduce(
+            (sum, s) => sum + (Number(s.durationSec) || 5),
+            0
+          ),
+          moodDistribution: moodCounts,
+          moodVariety,
+          dominantMood:
+            Object.entries(moodCounts).sort((a, b) => b[1] - a[1])[0]?.[0] ||
+            'neutral',
+          inferredShape: isExplainer ? 'explainer' : 'narrative',
+          // Rough theme tag from title keywords.
+          inferredTheme: inferTheme(w.metadata?.title || w.prompt || ''),
+        };
+      }
+      return { ...row, attribution };
+    });
+    res.json({
+      profileId,
+      period: { days, ...channel.period },
+      channel,
+      videos,
+      totals: {
+        publishedVideos: top.length,
+        attributedVideos: videos.filter((v) => v.attribution).length,
+        workflowsTotal: allWorkflows.length,
+        workflowsUploaded: [...byVideoId.keys()].length,
+        workflowsNotUploaded: allWorkflows.length - byVideoId.size,
+      },
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+function inferTheme(text) {
+  const t = String(text || '').toLowerCase();
+  if (/\b(thor|odin|loki|ragnarok|sigurd|fenrir|valhall|norse|sleipnir|mjolnir|jormungand|fafnir|baldr|sif)\b/.test(t)) return 'norse';
+  if (/\b(zeus|athena|hercules|achilles|trojan|odyssey|sphinx|medusa|olympus|pandora|hades|persephone|atlas)\b/.test(t)) return 'greek';
+  if (/\b(krishna|hanuman|shiva|vishnu|durga|ganesha|ravana|sita|rama|naga|mahabharat|karna|arjuna|brahma|asura)\b/.test(t)) return 'hindu';
+  if (/\b(buddha|nirvana|samsara|bodhi|dharma)\b/.test(t)) return 'buddhist';
+  if (/\b(monkey king|wukong|chang.?e|nuwa|cowherd|weaver|qixi|chinese|tang dynasty|jade emperor)\b/.test(t)) return 'chinese';
+  if (/\b(kitsune|yokai|momotaro|samurai|ronin|kaguya|urashima|shinto|tengu|yuki-onna|japan)\b/.test(t)) return 'japanese';
+  if (/\b(joan of arc|french|saint|knight templar|king arthur|excalibur|crusad)\b/.test(t)) return 'european-history';
+  if (/\b(anubis|osiris|pharaoh|pyramid|cleopatra|isis|horus|sphinx|nile)\b/.test(t)) return 'egyptian';
+  if (/\b(genghis|mongol|tomb|silk road|khan)\b/.test(t)) return 'mongolian-history';
+  if (/\b(zero|aryabhat|fibonacci|sanskrit|nalanda|chess|hampi|akbar|taj mahal)\b/.test(t)) return 'india-history';
+  if (/\b(c[uú] chulainn|banshee|leprechaun|fairy|celtic|gael|irish)\b/.test(t)) return 'celtic';
+  if (/\b(sandman|ole luk|krampus|wendigo|grim reaper|baba yaga|vasilisa|dullahan|slavic|sleepy hollow|jersey devil)\b/.test(t)) return 'folklore';
+  return 'other';
+}
+
+app.get('/api/workflows/:id/analytics', async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    if (!w.profileId) {
+      return res.status(400).json({ error: 'workflow has no profile' });
+    }
+    const videoId = w.youtube?.videoId;
+    if (!videoId) {
+      return res.status(400).json({ error: 'workflow has not been uploaded yet' });
+    }
+    const days = Math.max(1, Math.min(1825, parseInt(req.query.days || '90', 10)));
+    const data = await fetchVideoAnalytics(w.profileId, videoId, { days });
+    res.json(data);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 app.get('/auth/google', (_req, res) => {
   try {
     res.redirect(getAuthUrl());
@@ -663,7 +1123,11 @@ app.get('/api/workflows/:id/scene-variant/:scene/:variant', (req, res) => {
   }
   const p = path.resolve('data/workflows', id, `scene-${scene}-variant-${variant}.png`);
   if (!fs.existsSync(p)) return res.status(404).end();
-  res.setHeader('Cache-Control', 'public, max-age=300');
+  // The client appends ?v=<seed> as the cache buster. New variant
+  // generations produce fresh seeds, which invalidate by URL. Keep the
+  // HTTP-level cache short so the no-cache-buster fallback path still
+  // refreshes within a minute rather than 5.
+  res.setHeader('Cache-Control', 'public, max-age=60');
   res.sendFile(p);
 });
 
@@ -718,13 +1182,28 @@ function toClient(w) {
     prompt: w.prompt || '',
     rankingTopic: w.rankingTopic || '',
     sourceMode: w.sourceMode || 'auto',
+    videoMode: w.videoMode || 'short',
     storyContext: w.storyContext || null,
     // Pass scenes through verbatim — includes imageBuiltFromPrompt + cast +
-    // setting + composedPrompt for the wizard.
-    storyScenes: (w.storyScenes || []).map((s) => ({ ...s })),
+    // setting + composedPrompt for the wizard. Also flag `narrated` per
+    // scene based on whether scene-N.mp3 exists on disk; the Narration
+    // UI uses this for the ✓ indicator + per-scene re-narrate button.
+    storyScenes: (w.storyScenes || []).map((s, i) => {
+      const audioPath = path.join('data', 'workflows', w.id, `scene-${i}.mp3`);
+      let narrated = false;
+      try {
+        narrated = fs.statSync(audioPath).size > 0;
+      } catch {}
+      return { ...s, narrated };
+    }),
     voiceSettings: w.voiceSettings || { voice: null, speed: null },
+    thumbnailSceneIdx:
+      typeof w.thumbnailSceneIdx === 'number' ? w.thumbnailSceneIdx : null,
     soundEffects: w.soundEffects || [],
     soundEffectsApplied: !!w.soundEffectsApplied,
+    skipUpgradeToFull: !!w.skipUpgradeToFull,
+    backgroundMusic: w.backgroundMusic || null,
+    bgmUpdatedAt: w.bgmUpdatedAt || null,
     // Stage timestamps for the wizard's "stale" indicators.
     imagesUpdatedAt: w.imagesUpdatedAt || null,
     narrationUpdatedAt: w.narrationUpdatedAt || null,
@@ -765,4 +1244,21 @@ if (isProd) {
 const PORT = process.env.PORT || 3100;
 app.listen(PORT, () => {
   console.log(`feelgood-shorts (${isProd ? 'prod' : 'dev'}) on http://localhost:${PORT}`);
+  // Auto-spawn the CosyVoice 2 child server when TTS_PROVIDER=cosyvoice.
+  // No-op otherwise.
+  startCosyVoiceManager();
+  // One-time seed of premade voice clips (downloads from LibriVox on
+  // first boot, ~10MB total). Async, never blocks the listener.
+  seedPremadeVoices().catch((err) =>
+    console.warn(`[voice-library] seed failed: ${err.message}`)
+  );
 });
+
+// Graceful shutdown: kill the CosyVoice child too so we don't leak procs.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    console.log(`[server] caught ${sig}, stopping cosyvoice…`);
+    stopCosyVoiceManager();
+    process.exit(0);
+  });
+}
