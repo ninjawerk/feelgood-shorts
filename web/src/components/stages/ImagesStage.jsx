@@ -128,6 +128,17 @@ export default function ImagesStage({ workflow: w, onBack, onChange, onNavigate 
     onSceneChange(sceneIdx, { setting: settingId });
 
   const [savedAt, setSavedAt] = useState(0);
+  // Modal state for the enlarged-variant preview. When set, a full-size
+  // image overlay shows; clicking outside, the close button, or Esc
+  // dismisses.
+  const [enlarged, setEnlarged] = useState(null); // { sceneIndex, variantIndex, seed }
+  // Global Esc-to-close for the variant modal.
+  useEffect(() => {
+    if (!enlarged) return;
+    const onKey = (e) => { if (e.key === 'Escape') setEnlarged(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [enlarged]);
   const savePrompts = async () => {
     setSaving(true);
     setError(null);
@@ -559,10 +570,16 @@ export default function ImagesStage({ workflow: w, onBack, onChange, onNavigate 
                 // re-roll (which sets imageBuiltFromPrompt). Unpicked
                 // scenes stay visually empty in the catalog so progress is
                 // immediately legible.
+                // Cache-bust on the picked variant's seed (each newly-rolled
+                // variant set gets fresh seeds), so regenerating variants
+                // forces the browser to refetch.
+                const pickedSeed = isPicked
+                  ? (s.variants || []).find((v) => v.index === s.pickedVariantIdx)?.seed
+                  : null;
                 const thumbUrl = isPicked
-                  ? `/api/workflows/${w.id}/scene-variant/${i}/${s.pickedVariantIdx}`
+                  ? `/api/workflows/${w.id}/scene-variant/${i}/${s.pickedVariantIdx}?v=${pickedSeed || ''}`
                   : !hasVar && s.imageBuiltFromPrompt
-                    ? `/api/workflows/${w.id}/scene-image/${i}?v=${encodeURIComponent(s.pickedAt || w.imagesUpdatedAt || '')}`
+                    ? `/api/workflows/${w.id}/scene-image/${i}?v=${encodeURIComponent(`${s.pickedAt || ''}-${w.imagesUpdatedAt || ''}`)}`
                     : null;
                 const onJump = () => {
                   const el = document.getElementById(`image-row-${i}`);
@@ -684,12 +701,18 @@ export default function ImagesStage({ workflow: w, onBack, onChange, onNavigate 
                           key={v.index}
                           type="button"
                           className={`variant-tile ${isPicked ? 'variant-tile-picked' : ''}`}
-                          onClick={() => onPickVariant(i, v.index)}
-                          title={isPicked ? '✓ Picked' : `Use variant ${v.index + 1}`}
+                          onClick={() =>
+                            setEnlarged({
+                              sceneIndex: i,
+                              variantIndex: v.index,
+                              seed: v.seed,
+                            })
+                          }
+                          title={`Click to view large · #${v.index + 1}${isPicked ? ' · currently picked' : ''}`}
                           disabled={isPending}
                         >
                           <img
-                            src={`/api/workflows/${w.id}/scene-variant/${i}/${v.index}`}
+                            src={`/api/workflows/${w.id}/scene-variant/${i}/${v.index}?v=${v.seed || ''}`}
                             alt={`Variant ${v.index + 1}`}
                           />
                           <span className="variant-tile-label">
@@ -702,7 +725,7 @@ export default function ImagesStage({ workflow: w, onBack, onChange, onNavigate 
                     <div className="image-row-current">
                       <img
                         className="image-row-current-img"
-                        src={`/api/workflows/${w.id}/scene-image/${i}?v=${encodeURIComponent(s.pickedAt || w.imagesUpdatedAt || '')}`}
+                        src={`/api/workflows/${w.id}/scene-image/${i}?v=${encodeURIComponent(`${s.pickedAt || ''}-${w.imagesUpdatedAt || ''}`)}`}
                         alt={`Scene ${i + 1}`}
                         onError={(e) => {
                           if (clip?.thumbUrl && e.currentTarget.src !== clip.thumbUrl) {
@@ -964,6 +987,64 @@ export default function ImagesStage({ workflow: w, onBack, onChange, onNavigate 
           </button>
         </div>
       </div>
+
+      {/* Enlarged-variant modal. Opens when a variant tile is clicked.
+          Shows the full-size image at the workflow's actual output aspect
+          + a "Use this variant" button that picks + closes, or Esc/backdrop
+          to dismiss without picking. */}
+      {enlarged && (() => {
+        const scene = scenesDraft[enlarged.sceneIndex];
+        const pickedIdx = scene?.pickedVariantIdx;
+        const isPicked = pickedIdx === enlarged.variantIndex;
+        const usePick = async () => {
+          await onPickVariant(enlarged.sceneIndex, enlarged.variantIndex);
+          setEnlarged(null);
+        };
+        return (
+          <div
+            className="variant-modal-backdrop"
+            onClick={() => setEnlarged(null)}
+            onKeyDown={(e) => { if (e.key === 'Escape') setEnlarged(null); }}
+            tabIndex={-1}
+          >
+            <div
+              className="variant-modal"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                className="variant-modal-close"
+                onClick={() => setEnlarged(null)}
+                title="Close (Esc)"
+              >
+                ✕
+              </button>
+              <img
+                className="variant-modal-img"
+                src={`/api/workflows/${w.id}/scene-variant/${enlarged.sceneIndex}/${enlarged.variantIndex}?v=${enlarged.seed || ''}`}
+                alt={`Scene ${enlarged.sceneIndex + 1} variant ${enlarged.variantIndex + 1}`}
+              />
+              <div className="variant-modal-meta">
+                <div className="variant-modal-title">
+                  Scene {enlarged.sceneIndex + 1} · Variant #{enlarged.variantIndex + 1}
+                  {isPicked && <span className="variant-modal-picked"> ✓ currently picked</span>}
+                </div>
+                {scene?.narration && (
+                  <div className="variant-modal-narration">{scene.narration}</div>
+                )}
+                <div className="variant-modal-actions">
+                  <button className="secondary" onClick={() => setEnlarged(null)}>
+                    Close
+                  </button>
+                  <button onClick={usePick} disabled={isPicked}>
+                    {isPicked ? '✓ Already picked' : 'Use this variant'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

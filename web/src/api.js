@@ -47,13 +47,44 @@ export const api = {
   animateScene: (id, sceneIndex) =>
     json('POST', `/api/workflows/${id}/animate-scene`, { sceneIndex }),
   rerenderAudio: (id) => json('POST', `/api/workflows/${id}/rerender-audio`),
+  rerenderSceneAudio: (id, sceneIndex) =>
+    json('POST', `/api/workflows/${id}/rerender-audio`, { sceneIndex }),
   listVoices: () => json('GET', '/api/tts/voices'),
+  ttsStatus: () => json('GET', '/api/tts/status'),
+  listVoiceLibrary: () => json('GET', '/api/voices'),
+  selectVoice: (id) => json('POST', '/api/voices/select', { id }),
+  deleteVoice: (id) => json('DELETE', `/api/voices/${id}`),
+  uploadVoice: async (file, { label, description, refText } = {}) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (label) fd.append('label', label);
+    if (description) fd.append('description', description);
+    if (refText) fd.append('refText', refText);
+    const res = await fetch('/api/voices/upload', { method: 'POST', body: fd });
+    if (!res.ok) throw new Error((await res.json()).error || 'upload failed');
+    return res.json();
+  },
   approveWorkflow: (id) => json('POST', `/api/workflows/${id}/approve`),
   rejectWorkflow: (id) => json('POST', `/api/workflows/${id}/reject`),
   uploadWorkflow: (id) => json('POST', `/api/workflows/${id}/upload`),
   listProfiles: () => json('GET', '/api/profiles'),
   updateProfile: (id, patch) => json('PATCH', `/api/profiles/${id}`, patch),
   deleteProfile: (id) => json('DELETE', `/api/profiles/${id}`),
+  channelAnalytics: (profileId, { days = 28, topN = 10 } = {}) =>
+    json('GET', `/api/profiles/${profileId}/analytics?days=${days}&topN=${topN}`),
+  dashboardAnalytics: (profileId, { days = 28 } = {}) =>
+    json('GET', `/api/profiles/${profileId}/dashboard?days=${days}`),
+  workflowAnalytics: (id, { days = 90 } = {}) =>
+    json('GET', `/api/workflows/${id}/analytics?days=${days}`),
+  listMusic: () => json('GET', '/api/music'),
+  uploadMusic: async (file) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch('/api/music/upload', { method: 'POST', body: fd });
+    if (!res.ok) throw new Error((await res.json()).error || 'upload failed');
+    return res.json();
+  },
+  deleteMusic: (name) => json('DELETE', `/api/music/${encodeURIComponent(name)}`),
   listSfx: () => json('GET', '/api/sfx'),
   deleteSfx: (id) => json('DELETE', `/api/sfx/${id}`),
   searchSfx: (q) => json('GET', `/api/sfx/search?q=${encodeURIComponent(q)}`),

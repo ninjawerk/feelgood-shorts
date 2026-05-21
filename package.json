@@ -9,6 +9,7 @@
     "build": "vite build --root web"
   },
   "dependencies": {
+    "@elevenlabs/elevenlabs-js": "^2.49.0",
     "@vitejs/plugin-react": "^4.3.1",
     "dotenv": "^16.4.5",
     "express": "^4.21.1",

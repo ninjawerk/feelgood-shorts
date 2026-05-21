@@ -9,7 +9,17 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-const UPSCALE = () => parseFloat(process.env.DRAW_THINGS_UPSCALE || '2');
+// Upscale factor after SDXL generation. For 9:16 Shorts the default 2×
+// of a 832×1216 bucket → 1664×2432 gives plenty of pixels for 1080×1920
+// + parallax headroom. For 16:9 long-form 4K (3840×2160) we need a
+// stronger upscale to land enough source pixels — 4× of a 1216×832
+// bucket → 4864×3328 covers 4K plus parallax pan headroom.
+const UPSCALE = (aspect) => {
+  if (aspect === 'landscape') {
+    return parseFloat(process.env.DRAW_THINGS_UPSCALE_LONG || '4');
+  }
+  return parseFloat(process.env.DRAW_THINGS_UPSCALE || '2');
+};
 
 // Wan 2.2 / LTX models default to ~16 fps. Override via env if you load a
 // different video model that uses a different framerate.
@@ -22,8 +32,26 @@ const VIDEO_NUM_FRAMES = () =>
     : null;
 
 const BASE = () => process.env.DRAW_THINGS_URL || 'http://localhost:7860';
-const W = () => parseInt(process.env.DRAW_THINGS_WIDTH || '1024', 10);
-const H = () => parseInt(process.env.DRAW_THINGS_HEIGHT || '1792', 10);
+// Per-aspect SDXL bucket dims. SDXL was trained on fixed aspect-ratio
+// buckets — going outside them causes subject duplication (2 heads,
+// 4 hands).
+//   Portrait 9:16 → 832×1216 (ratio 0.685; close enough to 0.5625)
+//   Landscape 16:9 → 1344×768 (ratio 1.75; close enough to 1.778)
+// Previously used 1216×832 (1.46, more 3:2) which forced the ffmpeg
+// crop step to cut ~14% off the top + bottom of every long-form scene.
+// 1344×768 is the true 16:9 bucket and composition survives intact.
+const W = (aspect) => {
+  if (aspect === 'landscape') {
+    return parseInt(process.env.DRAW_THINGS_WIDTH_LONG || '1344', 10);
+  }
+  return parseInt(process.env.DRAW_THINGS_WIDTH || '1024', 10);
+};
+const H = (aspect) => {
+  if (aspect === 'landscape') {
+    return parseInt(process.env.DRAW_THINGS_HEIGHT_LONG || '768', 10);
+  }
+  return parseInt(process.env.DRAW_THINGS_HEIGHT || '1792', 10);
+};
 const TIMEOUT_MS = () =>
   Math.max(60_000, parseInt(process.env.DRAW_THINGS_TIMEOUT_SEC || '1800', 10) * 1000);
 
@@ -139,12 +167,11 @@ function defaultStepsFor(modelName) {
  * to the second pass when CONTROLNET_MODEL is set in .env and the user has
  * the corresponding ControlNet loaded in Draw Things.
  */
-export async function generateImage({ prompt, anchorImageB64, seed, quick = false }) {
-  // Quick mode: skip refinement + hand inpaint + upscale. Also runs the
-  // base pass at reduced steps. Used for variant previews — the picked
-  // variant is regenerated at full quality at compile time using the
-  // same (prompt, seed) so the final image matches the preview.
-  const draftBuf = await generateOnce({ prompt, anchorImageB64, seed, quick });
+export async function generateImage({ prompt, anchorImageB64, seed, quick = false, aspect = 'portrait' }) {
+  // `aspect` switches between SDXL's 9:16 portrait bucket (Shorts) and the
+  // 16:9 landscape bucket (long-form). Threaded through every downstream
+  // pass so refinement + hand inpaint use the same dims as the draft.
+  const draftBuf = await generateOnce({ prompt, anchorImageB64, seed, quick, aspect });
 
   if (quick) return draftBuf;
 
@@ -153,7 +180,7 @@ export async function generateImage({ prompt, anchorImageB64, seed, quick = fals
 
   if (refine) {
     try {
-      result = await refinePass({ prompt, seed, draftBuf });
+      result = await refinePass({ prompt, seed, draftBuf, aspect });
     } catch (err) {
       console.warn(`[drawthings] refinement pass failed, using draft: ${err.message}`);
     }
@@ -162,13 +189,13 @@ export async function generateImage({ prompt, anchorImageB64, seed, quick = fals
   const fixHands = (process.env.HAND_INPAINT_ENABLED || 'true').toLowerCase() !== 'false';
   if (fixHands) {
     try {
-      result = await inpaintHands({ prompt, imageBuf: result });
+      result = await inpaintHands({ prompt, imageBuf: result, aspect });
     } catch (err) {
       console.warn(`[drawthings] hand inpaint failed, using pre-inpaint: ${err.message}`);
     }
   }
 
-  const upscale = UPSCALE();
+  const upscale = UPSCALE(aspect);
   if (upscale > 1.01) {
     try {
       result = await upscaleImage(result, upscale);
@@ -255,7 +282,7 @@ async function upscaleImage(imageBuf, factor) {
  * just those regions with a focused hand-anatomy prompt. Composition outside
  * the mask is untouched.
  */
-async function inpaintHands({ prompt, imageBuf }) {
+async function inpaintHands({ prompt, imageBuf, aspect = 'portrait' }) {
   const tmpId = randomUUID();
   const imgPath = path.join(tmpdir(), `fgs-hands-img-${tmpId}.png`);
   const maskPath = path.join(tmpdir(), `fgs-hands-mask-${tmpId}.png`);
@@ -310,8 +337,8 @@ async function inpaintHands({ prompt, imageBuf }) {
   const body = {
     prompt: handPrompt,
     negative_prompt: handNegative,
-    width: W(),
-    height: H(),
+    width: W(aspect),
+    height: H(aspect),
     steps: Math.max(15, Math.round(defaultStepsFor(settings.model) * 0.7)),
     cfg_scale: settings.guidance_scale ?? 4,
     batch_size: 1,
@@ -335,7 +362,7 @@ async function inpaintHands({ prompt, imageBuf }) {
   return Buffer.from(b64, 'base64');
 }
 
-async function generateOnce({ prompt, anchorImageB64, seed, quick = false }) {
+async function generateOnce({ prompt, anchorImageB64, seed, quick = false, aspect = 'portrait' }) {
   const settings = await readCurrentSettings();
   const target = defaultStepsFor(settings.model);
   let steps;
@@ -361,8 +388,8 @@ async function generateOnce({ prompt, anchorImageB64, seed, quick = false }) {
     prompt,
     negative_prompt: NEGATIVE,
     seed: typeof seed === 'number' ? seed : -1,
-    width: W(),
-    height: H(),
+    width: W(aspect),
+    height: H(aspect),
     steps,
     cfg_scale: settings.guidance_scale ?? 4,
     batch_size: 1,
@@ -388,7 +415,7 @@ async function generateOnce({ prompt, anchorImageB64, seed, quick = false }) {
  * object pointing the same draft image (typically tile / soft-edge / reference
  * type) for stronger structural preservation during the refinement.
  */
-async function refinePass({ prompt, seed, draftBuf }) {
+async function refinePass({ prompt, seed, draftBuf, aspect = 'portrait' }) {
   const settings = await readCurrentSettings();
   const target = defaultStepsFor(settings.model);
   const refineSteps = Math.max(8, Math.round(target * 0.5));
@@ -399,8 +426,8 @@ async function refinePass({ prompt, seed, draftBuf }) {
     prompt,
     negative_prompt: NEGATIVE,
     seed: typeof seed === 'number' ? seed : -1,
-    width: W(),
-    height: H(),
+    width: W(aspect),
+    height: H(aspect),
     steps: refineSteps,
     cfg_scale: settings.guidance_scale ?? 4,
     batch_size: 1,

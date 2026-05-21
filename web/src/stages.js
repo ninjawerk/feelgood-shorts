@@ -11,6 +11,7 @@ export const STAGES = [
   { key: 'review', label: 'Review', emoji: '🔎' },
   { key: 'narration', label: 'Narration', emoji: '🎙' },
   { key: 'compile', label: 'Compile', emoji: '🎬' },
+  { key: 'music', label: 'Music', emoji: '🎵' },
   { key: 'upload', label: 'Upload', emoji: '📺' },
 ];
 
@@ -57,9 +58,22 @@ export function isUploadDone(w) {
   return w?.youtube?.status === 'uploaded';
 }
 
+/** Music stage is "done" when the compile included the chosen music
+ * AND the music was applied at the last compile (compiledAt >= bgmUpdatedAt).
+ * Music is optional — if no track is picked, the stage is considered done.
+ */
+export function isMusicDone(w) {
+  if (!isCompileDone(w)) return false;
+  const bgm = w?.backgroundMusic;
+  if (!bgm?.path) return true;
+  if (!w?.bgmUpdatedAt || !w?.compiledAt) return true;
+  return t(w.compiledAt) >= t(w.bgmUpdatedAt);
+}
+
 /** Returns the highest stage key the workflow has completed (or null). */
 export function highestCompletedStage(w) {
   if (isUploadDone(w)) return 'upload';
+  if (isMusicDone(w)) return 'music';
   if (isCompileDone(w)) return 'compile';
   if (isNarrationDone(w)) return 'narration';
   if (isReviewDone(w)) return 'review';
@@ -75,6 +89,7 @@ export function nextStage(w) {
   if (!isReviewDone(w)) return 'review';
   if (!isNarrationDone(w)) return 'narration';
   if (!isCompileDone(w)) return 'compile';
+  if (!isMusicDone(w)) return 'music';
   if (!isUploadDone(w)) return 'upload';
   return 'upload'; // everything done — stay on upload
 }
@@ -93,6 +108,8 @@ export function isStageReachable(w, stage) {
       return isImagesDone(w);
     case 'compile':
       return isNarrationDone(w);
+    case 'music':
+      return isCompileDone(w);
     case 'upload':
       return isCompileDone(w);
     default:
@@ -144,6 +161,8 @@ export function isStageDone(w, stage) {
       return isNarrationDone(w);
     case 'compile':
       return isCompileDone(w);
+    case 'music':
+      return isMusicDone(w);
     case 'upload':
       return isUploadDone(w);
     default:
