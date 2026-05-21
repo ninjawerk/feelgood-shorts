@@ -4,10 +4,16 @@ import { randomUUID } from 'node:crypto';
 import { gatherCandidates } from './sources/index.js';
 import { downloadCandidate, probe } from './downloader.js';
 import { generateCaptions, derivePexelsQuery } from './captioner.js';
-import { makeThumbnail, renderCompilation, compileStoryFinal, mixSoundEffects } from './ffmpeg.js';
+import {
+  makeThumbnail,
+  renderCompilation,
+  compileStoryFinal,
+  mixSoundEffects,
+  mixBackgroundMusic,
+} from './ffmpeg.js';
 import { getSfx, sfxFilePath } from './sfx.js';
 import { getWorkflow, listWorkflows, saveWorkflow, updateWorkflow, deleteWorkflow } from './store.js';
-import { uploadShort } from './youtube.js';
+import { uploadShort, postFirstComment } from './youtube.js';
 import { listProfiles, getProfile } from './profiles.js';
 import { getUsedSet, markUsed } from './used-urls.js';
 import {
@@ -53,7 +59,13 @@ export function setProgress(id, label, percent) {
   });
 }
 
-export async function createWorkflow({ profileId, prompt, manualCandidates, sourceMode } = {}) {
+export async function createWorkflow({
+  profileId,
+  prompt,
+  manualCandidates,
+  sourceMode,
+  videoMode,
+} = {}) {
   const id = randomUUID();
   let resolvedProfileId = profileId;
   if (!resolvedProfileId) {
@@ -66,6 +78,34 @@ export async function createWorkflow({ profileId, prompt, manualCandidates, sour
   if (mode === 'story' && !prompt?.trim()) {
     throw new Error('Story mode needs a prompt — describe the story you want to tell.');
   }
+  // Short vs long-form output. Defaults to 'short' for backward compat with
+  // every workflow created before this field existed.
+  const vMode = videoMode === 'long' ? 'long' : 'short';
+
+  // Long-form workflows ship with a default music track + sleep-tier
+  // volume curve so the Music stage isn't empty by default. Track was
+  // hand-picked for sleep-history register (~5 min ambient). Curve =
+  // flat ~-25 dB with a soft 8s fade-in + 15s fade-out, calibrated for a
+  // 12 min target — the music stage's existing auto-extend logic stretches
+  // the last point if the actual rendered video runs longer.
+  const LONG_DEFAULT_MUSIC_PATH = path.resolve(
+    'data/music/leberch-soundscape.mp3'
+  );
+  const defaultBackgroundMusic =
+    vMode === 'long'
+      ? {
+          path: LONG_DEFAULT_MUSIC_PATH,
+          curve: [
+            { t: 0, db: -50 },
+            { t: 8, db: -25 },
+            { t: 705, db: -25 },
+            { t: 720, db: -50 },
+          ],
+          loop: true,
+          offsetSec: 0,
+        }
+      : null;
+
   const workflow = {
     id,
     createdAt: new Date().toISOString(),
@@ -84,8 +124,10 @@ export async function createWorkflow({ profileId, prompt, manualCandidates, sour
     prompt: (typeof prompt === 'string' ? prompt : '').slice(0, 1000),
     rankingTopic: '',
     sourceMode: mode,
+    videoMode: vMode,
     storyContext: null,
     voiceSettings: { voice: null, speed: null },
+    backgroundMusic: defaultBackgroundMusic,
   };
   await saveWorkflow(workflow);
   // Run async — don't await
@@ -399,7 +441,13 @@ async function renderWorkflow(id) {
     // Story mode: render silent scene clips lazily here (per pick / re-roll
     // we only updated scene-N.png — never the clip). renderAllPickedSceneClips
     // detects stale clips by mtime and renders only what's needed.
-    await renderAllPickedSceneClips(id, dir);
+    //
+    // If the user opted to skip the full-quality upgrade, we use whatever
+    // scene-N.png is on disk (the preview-quality variant). Saves ~3-5 min
+    // per workflow at the cost of softer images. Per-workflow toggle.
+    await renderAllPickedSceneClips(id, dir, {
+      skipUpgrade: !!w.skipUpgradeToFull,
+    });
 
     const wAfterClips = await getWorkflow(id);
     const sceneAssets = (wAfterClips.clips || [])
@@ -418,6 +466,7 @@ async function renderWorkflow(id) {
       scenes: sceneAssets,
       outputPath: basePath,
       onProgress: (label, percent) => setProgress(id, label, percent),
+      videoMode: w.videoMode || 'short',
     });
   } else {
     await renderCompilation({
@@ -429,8 +478,35 @@ async function renderWorkflow(id) {
       skipNormalize: false,
     });
   }
+  // Two-step audio mixdown: SFX first, then background music. We keep an
+  // intermediate file so the music's piecewise volume envelope is applied
+  // ONCE over the final SFX-mixed audio (otherwise the envelope would
+  // drift relative to scene boundaries during SFX timing changes).
   const sfxList = await resolveSoundEffects(w.soundEffects);
-  await mixSoundEffects({ basePath, sfxList, outputPath: finalPath });
+  let preMusicPath = basePath;
+  if (sfxList.length > 0) {
+    preMusicPath = path.join(OUTPUT_DIR, `${id}-with-sfx.mp4`);
+    await mixSoundEffects({ basePath, sfxList, outputPath: preMusicPath });
+  }
+  const bgm = w.backgroundMusic;
+  if (bgm?.path) {
+    await mixBackgroundMusic({
+      basePath: preMusicPath,
+      musicPath: bgm.path,
+      curve: bgm.curve || [],
+      offsetSec: Number(bgm.offsetSec) || 0,
+      loop: bgm.loop !== false,
+      outputPath: finalPath,
+    });
+  } else {
+    // No music — preMusicPath becomes the final output.
+    if (preMusicPath !== finalPath) {
+      await fs.copyFile(preMusicPath, finalPath);
+    } else {
+      // No SFX either → copy basePath to finalPath
+      await fs.copyFile(basePath, finalPath);
+    }
+  }
   const fw = await getWorkflow(id);
   fw.status = 'done';
   fw.progress = null;
@@ -489,20 +565,26 @@ function generatedDefaults(workflow) {
  */
 function storyDefaults(workflow) {
   const ctx = workflow.storyContext || {};
+  const isLong = workflow.videoMode === 'long';
   const rawTitle = String(ctx.title || '').trim();
   // Fallback chain: storyContext.title → first-narration first-sentence →
-  // user prompt first sentence → "Untitled story". Ensure '#shorts'
-  // suffix so YT picks it up as a Short.
+  // user prompt first sentence → "Untitled story". For Shorts we suffix
+  // '#shorts' so YT classifies it correctly; for long-form we leave the
+  // title alone — YouTube doesn't want #shorts on documentary uploads.
   const baseTitle =
     rawTitle ||
     String(workflow.storyScenes?.[0]?.narration || '').split(/[.!?]/)[0].slice(0, 70).trim() ||
     String(workflow.prompt || '').split(/[.!?]/)[0].slice(0, 70).trim() ||
     'Untitled story';
-  const title = baseTitle.includes('#shorts') ? baseTitle : `${baseTitle} #shorts`;
+  const title = isLong
+    ? baseTitle.replace(/\s*#shorts\b/gi, '').trim()
+    : (baseTitle.includes('#shorts') ? baseTitle : `${baseTitle} #shorts`);
 
   const tags = Array.isArray(ctx.tags) && ctx.tags.length
-    ? ctx.tags.slice(0, 20)
-    : ['shorts', 'story', 'storytime', 'shortstory'];
+    ? ctx.tags.slice(0, 20).filter((t) => isLong ? !/^shorts?$/i.test(t) : true)
+    : (isLong
+        ? ['history', 'mystery', 'documentary', 'storytime', 'bedtime stories']
+        : ['shorts', 'story', 'storytime', 'shortstory']);
   const hashtags = tags.map((t) => '#' + String(t).replace(/^#/, '').replace(/\s+/g, '')).join(' ');
 
   // Hook = the opening narration line (Claude already writes these to grab
@@ -519,7 +601,27 @@ function storyDefaults(workflow) {
     .filter(Boolean)
     .join('\n');
 
-  return { title, description, tags, privacyStatus: 'private' };
+  // Default pinned first comment: invite a reply with a story-specific
+  // question + a soft sub-pitch. The hook line is the opening narration —
+  // it's the part the viewer just heard, so a question that responds to
+  // it lands naturally. User can edit per-workflow before uploading.
+  const firstComment = [
+    hook ? `${hook}` : '',
+    hook ? '' : '',
+    'What would you have done? 👇',
+    '',
+    'New myth + history short every few days. Subscribe so the next one lands in your feed.',
+  ]
+    .filter((line) => line !== undefined && line !== null)
+    .join('\n')
+    .trim();
+
+  // YouTube category. Shorts default = 15 (Pets & Animals, legacy from
+  // the cat-compilation era). Long-form history content fits 27 (Education)
+  // better — also boosts the algorithm's "informative" classification.
+  const categoryId = isLong ? '27' : '15';
+
+  return { title, description, tags, privacyStatus: 'private', firstComment, categoryId };
 }
 
 function catCompilationDefaults(workflow) {
@@ -570,6 +672,8 @@ export function effectiveMetadata(workflow) {
     description: o.description ?? def.description,
     tags: Array.isArray(o.tags) && o.tags.length ? o.tags : def.tags,
     privacyStatus: o.privacyStatus ?? def.privacyStatus,
+    firstComment: o.firstComment ?? def.firstComment ?? '',
+    categoryId: o.categoryId ?? def.categoryId ?? '15',
   };
 }
 
@@ -593,12 +697,23 @@ export async function patchWorkflow(id, patch) {
       if (['private', 'unlisted', 'public'].includes(p.privacyStatus)) {
         o.privacyStatus = p.privacyStatus;
       }
+      // Pinned-first-comment auto-post text. YouTube caps comment length at
+      // 10k; we cap at 1000 since these are short engagement hooks.
+      if (typeof p.firstComment === 'string') {
+        o.firstComment = p.firstComment.slice(0, 1000);
+      }
     }
     if (typeof patch.profileId === 'string' || patch.profileId === null) {
       w.profileId = patch.profileId || null;
     }
     if (typeof patch.rankingTopic === 'string') {
       w.rankingTopic = patch.rankingTopic.slice(0, 60).trim();
+    }
+    // Skip the preview→full upgrade at compile time. When true, scene-N.png
+    // is used as-is (whatever the picked variant produced). Default false
+    // preserves the existing "always upgrade" behaviour.
+    if (typeof patch.skipUpgradeToFull === 'boolean') {
+      w.skipUpgradeToFull = patch.skipUpgradeToFull;
     }
     // User-chosen YouTube thumbnail: the scene index whose scene-N.png
     // gets uploaded as the custom thumbnail. Defaults to 0 (first scene).
@@ -741,6 +856,33 @@ export async function patchWorkflow(id, patch) {
         .filter((s) => s.sfxId);
       w.soundEffectsApplied = false;
     }
+    // Background music: a track path + volume-envelope curve. Pass
+    // `null` to clear. The curve is an array of breakpoints [{t, db}].
+    // bgmUpdatedAt is bumped on every change so the Music stage can tell
+    // whether the current compile reflects the latest curve.
+    if (patch.backgroundMusic !== undefined) {
+      if (patch.backgroundMusic === null) {
+        w.backgroundMusic = null;
+        w.bgmUpdatedAt = new Date().toISOString();
+      } else if (typeof patch.backgroundMusic === 'object') {
+        const bgm = patch.backgroundMusic;
+        const curve = Array.isArray(bgm.curve)
+          ? bgm.curve
+              .map((p) => ({
+                t: Math.max(0, Number(p.t) || 0),
+                db: Math.max(-60, Math.min(12, Number(p.db) || 0)),
+              }))
+              .sort((a, b) => a.t - b.t)
+          : [];
+        w.backgroundMusic = {
+          path: String(bgm.path || '').slice(0, 500) || null,
+          curve,
+          offsetSec: Math.max(0, Number(bgm.offsetSec) || 0),
+          loop: bgm.loop !== false,
+        };
+        w.bgmUpdatedAt = new Date().toISOString();
+      }
+    }
     // After any storyContext or storyScenes edit, deterministically rebuild
     // every scene's composedPrompt from cast + settings + scene refs. This
     // means a single edit to a character's description instantly propagates
@@ -838,6 +980,37 @@ export async function uploadWorkflow(id) {
       thumbnailPath,
       ...meta,
     });
+
+    // Auto-post the first comment. Non-fatal — if it fails (missing scope,
+    // rate limit, channel under review, etc.) the upload still stands.
+    // YouTube doesn't let API clients PIN comments, so the user still has
+    // to pin it manually in Studio — but it'll already be drafted and
+    // posted, which is the slow part.
+    let firstComment = null;
+    if (meta.firstComment && result.videoId) {
+      try {
+        const posted = await postFirstComment({
+          profileId,
+          videoId: result.videoId,
+          text: meta.firstComment,
+        });
+        firstComment = {
+          status: 'posted',
+          text: meta.firstComment,
+          ...posted,
+        };
+      } catch (err) {
+        console.warn(
+          `[upload] first-comment post failed for ${result.videoId}: ${err.message}`
+        );
+        firstComment = {
+          status: 'failed',
+          text: meta.firstComment,
+          error: err.message,
+        };
+      }
+    }
+
     return updateWorkflow(id, (w) => {
       w.youtube = {
         status: 'uploaded',
@@ -845,6 +1018,7 @@ export async function uploadWorkflow(id) {
         uploadedAt: new Date().toISOString(),
         title: meta.title,
         profileId,
+        firstComment,
       };
       return w;
     });
@@ -1199,10 +1373,14 @@ export async function rerenderStorySceneVideo(id, sceneIndex) {
  * regenerateAssets since image gen is skipped (~10-15 min/workflow vs
  * ~25 min for full regen).
  */
-export async function rerenderStoryAudio(id) {
+export async function rerenderStoryAudio(id, options = {}) {
   const w = await getWorkflow(id);
   if (!w) throw new Error('not found');
   if (w.sourceMode !== 'story') throw new Error('only valid for story workflows');
+
+  const sceneIndex = Number.isInteger(options.sceneIndex)
+    ? options.sceneIndex
+    : null;
 
   // Always take ownership of the status — this function is invoked from the
   // HTTP endpoint and the caller expects a complete end-to-end operation
@@ -1216,10 +1394,19 @@ export async function rerenderStoryAudio(id) {
 
   (async () => {
     const dir = await workflowDir(id);
-    await rerenderAudio(id, dir);
-    // Always concat to a fresh output.mp4 so the user gets the new audio
-    // baked into the downloadable / uploadable final video.
-    await renderWorkflow(id);
+    await rerenderAudio(id, dir, sceneIndex !== null ? { sceneIndex } : {});
+    // Narration is now strictly manual end-to-end — no auto clip rendering,
+    // no auto compile. User goes to Compile stage and clicks the buttons
+    // there when ready. Just mark the workflow as done with stale clips/
+    // compile so the UI's "stale" indicators flag what needs rebuilding.
+    await updateWorkflow(id, (w) => {
+      w.status = 'done';
+      w.progress = null;
+      // narrationUpdatedAt was already bumped inside rerenderAudio →
+      // isCompileStale(w) will return true → Compile stage shows the
+      // "out of date" banner.
+      return w;
+    });
   })().catch(async (err) => {
     console.error(`[workflow ${id}] re-narrate failed:`, err);
     await updateWorkflow(id, (w) => {

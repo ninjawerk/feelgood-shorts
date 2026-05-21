@@ -83,18 +83,36 @@ function runClaude(prompt) {
 }
 
 export async function generateStoryScript(userPrompt, sceneCount = 10, options = {}) {
-  const targetTotal = Math.min(55, sceneCount * 3);
+  // Two pacing modes:
+  //   - short (default): ~55s total, 2-6s per scene, 1-2 sentences per narration
+  //   - long: 10+ minutes total, ~60-90s per scene, 4-6 sentences (~150-200
+  //           words) per narration — Bedtime-Stories / documentary cadence.
+  const isLong = options.videoMode === 'long';
+  const perSceneTarget = isLong
+    ? options.targetSecondsPerScene || 72
+    : 3;
+  const targetTotal = isLong
+    ? sceneCount * perSceneTarget
+    : Math.min(55, sceneCount * perSceneTarget);
   const perScene = Math.max(2, Math.round(targetTotal / sceneCount));
   const hint = modelHint(options.modelName);
 
-  const prompt = `${hint ? hint + '\n\n' : ''}You are scripting a ~${Math.round(targetTotal)}-second vertical YouTube Short that tells a story through ${sceneCount} still images with narration.
+  const formatLine = isLong
+    ? `You are scripting a ~${Math.round(targetTotal / 60)}-minute YouTube documentary-style video that tells a story through ${sceneCount} still images with measured, calm narration. The pacing is slow and atmospheric — think Bedtime Stories or Voices of the Past. Each image holds the screen for roughly ${perScene} seconds while the narrator reads 6-9 sentences over it.
+
+CRITICAL LENGTH REQUIREMENT: the total narration MUST run at least ${Math.round(targetTotal * 0.85 / 60)} minutes of speech. At a ~145 words-per-minute narrator pace (which is what our TTS lands at), that means **at least ${Math.round(targetTotal * 0.85 * 145 / 60)} words across all ${sceneCount} scenes combined** — and ideally ${Math.round(targetTotal * 145 / 60)}+ words for a ${Math.round(targetTotal / 60)}-minute video. Aim for **~${Math.round((targetTotal * 145 / 60) / sceneCount)} words per scene** (about 6-9 sentences). DO NOT under-write. Previous outputs landed at half the target length because the model under-counted; check your sentence count per scene and write more if needed.`
+    : `You are scripting a ~${Math.round(targetTotal)}-second vertical YouTube Short that tells a story through ${sceneCount} still images with narration.`;
+
+  const prompt = `${hint ? hint + '\n\n' : ''}${formatLine}
 
 USER STORY PROMPT: """${userPrompt}"""
 
 Return ONLY a valid JSON object (no comments, no trailing commas, no markdown fences, no preamble) with these keys:
-- "title": a punchy YouTube Short title for this story, 50-80 characters. Format like "[Story Name] — [Subgenre or Hook]". Examples: "Mjolnir's Theft — Norse Mythology", "Odin's Eye — The Price of Wisdom". Hooky but accurate. Do NOT include hashtags or emojis.
+- "title": ${isLong ? 'a YouTube long-form-video title, 50-90 characters. Format: "[Story Name] | [Subgenre or Hook]" — documentary tone. Examples: "The Sealed Tomb of China\'s First Emperor | The Greatest Archaeological Mystery", "The Lost City of Dwarka | Where Mythology Meets Marine Archaeology". Calm, factual, evocative. No "EXCLUSIVE!", no all-caps, no hashtags.' : 'a punchy YouTube Short title for this story, 50-80 characters. Format like "[Story Name] — [Subgenre or Hook]". Examples: "Mjolnir\'s Theft — Norse Mythology", "Odin\'s Eye — The Price of Wisdom". Hooky but accurate. Do NOT include hashtags or emojis.'}
 - "tags": an array of 8-15 lowercase YouTube tags relevant to the story's genre, characters, and themes. No '#' prefix.
-- "style": ONE sentence describing the visual style for every scene. MUST START with the image-type label (e.g. "Painterly cartoon illustration", "Watercolor storybook painting", "Digital anime art", "Oil painting"). Then style execution detail (brushwork, palette, lighting, mood). Avoid mixing conflicting styles ("photorealistic manga" is bad). Simplified English.
+- "style": ONE sentence describing the visual style for every scene.${isLong
+  ? ` REQUIRED FOR LONG-FORM: use this exact sleep-tier visual register — calm muted oil-painting atmospheric, NOT the punchy cartoon style used for Shorts. The string should read very close to: "Atmospheric oil painting in muted earth tones — deep umbers, dusty blues, parchment whites. Hazy diffused lighting like fog at dawn or candle through smoke. Low contrast, soft brushwork. 19th-century history book illustration plate. Wide contemplative composition. Gentle softness, never harsh detail." You may tweak details to match the story's setting (e.g. swap "fog at dawn" for "dust through desert haze" if the story is set in Egypt) but keep the overall low-saturation, painterly, atmospheric character. Sleep-content viewers find high-contrast cartoon styles too stimulating.`
+  : ' MUST START with the image-type label (e.g. "Painterly cartoon illustration", "Watercolor storybook painting", "Digital anime art", "Oil painting"). Then style execution detail (brushwork, palette, lighting, mood). Avoid mixing conflicting styles ("photorealistic manga" is bad). Simplified English.'}
 - "cast": an array of every named character. Each entry: { "id": short kebab-case (e.g. "thor", "old-fox"), "name": "Thor", "description": one sentence of concrete physical details for an image model. STRICT RULES for description: (1) Do NOT prefix with "a single", "one", "a solitary" — count is stated at the SCENE level (in imagePrompt's framing). Just describe traits. WRONG: "A single muscular warrior with red hair". RIGHT: "Muscular warrior with long red hair and a thick red beard, wearing a red cape over iron armor". (2) Do NOT include the character's name — lives in "name". (3) ALWAYS START WITH A HEIGHT / SCALE ANCHOR relative to a standard human, EVEN FOR HUMAN CHARACTERS, to give the model a comparative baseline. Examples: "Standard human height, muscular warrior with…", "Towering frost giant easily twice human height, hunched, …", "Tiny field mouse the size of a thumb, …", "Colossal serpent thick as a ship's mast and fifty metres long, …". Without this anchor SDXL drifts toward exaggerated character sizes (heroes become giants, sidekicks become children). (4) For animals include limb/eye counts. (5) For iconic props (Thor's hammer, a king's crown), describe them in a NEUTRAL POSITION (e.g. "warhammer at his belt", "sword sheathed at his side", "crown upon his head") — NOT actively held (e.g. "holding the hammer") since the scene action might not have him holding it. (6) Simplified English; concrete clothing/feature details; one sentence; no pronouns. } These descriptions are reused VERBATIM across every scene the character appears in.
 - "settings": an array of every distinct location. Each entry: { "id": short kebab-case (e.g. "asgard-hall"), "name": "Asgard's great hall", "description": one sentence with: indoor/outdoor, architecture/materials, lighting + time of day + weather, foreground→background spatial cues. } Reused VERBATIM across every scene set there.
 - "scenes": an array of EXACTLY ${sceneCount} objects, each with:
@@ -106,12 +124,19 @@ Return ONLY a valid JSON object (no comments, no trailing commas, no markdown fe
         4b. WHEN MULTIPLE CHARACTERS ARE IN THE SAME SCENE, INCLUDE A COMPARATIVE-HEIGHT PHRASE so the model renders correct relative scale. Examples: "Hymir towering over Thor at twice his height, Thor reaching only to Hymir's chest", "the wolf cub barely taller than Tyr's boots", "Odin and the giant face-to-face, the giant a full head taller". Without this, foreground/background framing makes the foreground character appear oversized regardless of their canonical scale.
         5. ACTION + FRAMING + SPATIAL ONLY — no appearance, clothing, or environment re-description (the registries cover that). Add a one-word mood at the end if it helps ("tense", "joyful", "ominous").
         6. SIMPLIFIED ENGLISH — short, declarative, max ~30 words.
-        7. AVOID forbidden phrases: "the main focus is", "particular attention to", "the camera captures", "as if". The structure of the prompt already implies focus.
+        7. AVOID forbidden phrases: "the main focus is", "particular attention to", "the camera captures", "as if". The structure of the prompt already implies focus.${isLong
+        ? `
+        8. LONG-FORM SLEEP-TIER COMPOSITION: lean strongly toward wide / atmospheric / landscape framing over close-up character action. Sleep-content viewers respond to vista shots, architecture, the broad sweep of a place — not faces locked in dramatic action.
+           - Prefer: "Wide shot of the ruined city walls under a heavy fog, no figures in frame", "Distant view of a single horseman crossing the empty steppe at dusk", "High overhead view of the temple compound buried in jungle".
+           - Use sparingly: tight close-ups, action shots, dramatic confrontations. They wake people up.
+           - At least 6 of the 10 scenes should be wide / establishing / atmospheric (no faces or distant figures). The other 3-4 can be character-focused for the story's key moments.
+           - When characters do appear, frame them as small figures in a larger landscape — "Genghis Khan standing alone on a ridge, the steppe stretching to the horizon behind him" rather than "Close-up of Genghis Khan's face." This holds the dreamstate.`
+        : ''}
        GOOD: "Wide shot of Thor and Hymir on the deck, Thor in the foreground gripping the line, Hymir behind him bracing against the mast, tense."
        BAD: "Wide shot of a muscular red-haired warrior pulling a thick rope against grey waves, a giant green serpent emerges from dark choppy ocean. The main focus is on Thor's effort." (re-describes Thor + waves, vague focus directive)
     - "cast": array of refs to cast members visible in this scene. Each ref is { "id": "thor" } or { "id": "tyr", "state": "his right arm now ends at a stump" } if the character has changed since their canonical description (e.g. lost a limb, aged, changed clothes). Only include characters truly visible in frame.
     - "setting": the id of the setting this scene takes place in (single string, e.g. "asgard-hall").
-    - "narration": what the narrator SAYS. 1-2 sentences. Conversational and vivid. No stage directions.
+    - "narration": what the narrator SAYS. ${isLong ? `6-9 sentences (~${Math.round((targetTotal * 145 / 60) / sceneCount * 0.85)}-${Math.round((targetTotal * 145 / 60) / sceneCount * 1.15)} words). Slow, measured, atmospheric — documentary-narration pacing. Plenty of room to breathe. If you wrote a short paragraph, add a third or fourth detail to flesh it out — landscape description, internal monologue, historical context, a relevant aside. Sleep-tier listeners benefit from extra texture, not breathless plot beats.` : '1-2 sentences. Conversational and vivid.'} No stage directions.
       EMOTIONAL PUNCTUATION — use these AGGRESSIVELY, the TTS engine honours them as breath / pause cues. Without them, every line reads flat:
         * "…" (real ellipsis char, three dots) — a held breath, a swallow. Use freely in sad / tender / awe / dramatic moments. Up to TWO per scene when the emotion warrants it. e.g. "And then… she was gone." or "He stood there… alone… for three days."
         * "—" (em-dash) — interruption, urgency, a thought breaking open. Use in tense / excited / awe scenes. e.g. "He turned — and the dragon was already upon him."
@@ -129,27 +154,51 @@ Return ONLY a valid JSON object (no comments, no trailing commas, no markdown fe
         "triumphant"  — victory, climax payoff, the moment everything pays off
         "hopeful"     — final lessons, morals, "and so they lived", uplift after hardship
       Pick the dominant register — TTS will adjust pacing per mood (sad/tender slower, excited/triumphant slightly faster).
-    - "durationSec": a number between 2 and 6 (aim around ${perScene}).
+    - "durationSec": ${isLong ? `a number between 50 and 90 (aim around ${perScene}). This is how long the still image holds while the narrator reads. Longer narration → longer durationSec.` : `a number between 2 and 6 (aim around ${perScene}).`}
 
-WRITING RULES — these are what make a Short go viral, not just OK:
+WRITING RULES — these are what make ${isLong ? 'a long-form documentary work' : 'a Short go viral'}, not just OK:
 
-HOOK (scene 1): the first line must make someone stop scrolling. Pick one:
+HOOK (scene 1): ${isLong
+  ? `open with a CALM TWO-PART STRUCTURE designed to welcome BOTH the active listener and the listener who's settling down to sleep. This is the Bedtime-Stories / Voices-of-the-Past tradition — invite both audiences without naming "sleep" explicitly.
+
+Scene 1 narration MUST begin with this exact opening cadence (you can swap the comma phrasing if needed but keep the three beats: greeting → dual-mode invitation → premise transition):
+
+  "Welcome. Whether you've come to listen, or simply to rest — settle in. [SMOOTH TRANSITION INTO THE PREMISE]…"
+
+Then continue into 3-5 sentences that set the scene, the time, the place, the question that will pull the listener through the next 12 minutes. Measured weight, atmospheric certainty. Slow, almost hushed. Examples of the premise-transition:
+  - "…The story we are going to tell tonight begins in the deep silence of the steppe, more than eight centuries ago."
+  - "…Far across the Arabian Sea, in a small chapel in the highlands of northern Ethiopia, sits what may be the most contested holy object in the world."
+  - "…For more than three thousand years, the people of central Mexico kept telling a story about a city in the middle of a lake. Then divers found it."
+
+The opening greeting is non-negotiable — it tells the algorithm and the listener that this is calm long-form content. Without it, sleep-listeners drift away to other channels and active history viewers feel they've landed in something undifferentiated.`
+  : `the first line must make someone stop scrolling. Pick one:
   - A provocative question ("What if your grandmother had a secret she took to her grave?")
   - A bold claim ("Most people don't know this 800-year-old tale changed how kings ruled.")
   - An in-medias-res action ("She opened the box, and a dragon's breath spilled out.")
-  Do NOT start with backstory, "once upon a time", or scene-setting prose.
+  Do NOT start with backstory, "once upon a time", or scene-setting prose.`}
 
 PACING:
   - Vary scene framing across the ${sceneCount} scenes — alternate wide / medium / close-up / detail shots. Never two wide shots in a row.
-  - Narration durations should sum to roughly ${Math.round(targetTotal - 5)}-${Math.round(targetTotal + 5)} seconds total (must stay under 60).
+  - Narration durations should sum to roughly ${Math.round(targetTotal - (isLong ? 30 : 5))}-${Math.round(targetTotal + (isLong ? 30 : 5))} seconds total${isLong ? '' : ' (must stay under 60)'}.
   - Build a clear arc: hook → setup → rising → climax → payoff/twist — proportional to scene count.
-  - Vary durationSec by emotional intensity:
+${isLong
+  ? `  - durationSec stays in the 50-90 second range across every scene. Longer scenes (75-90s) for atmospheric opening + climax + ending; shorter (50-65s) for transitional beats. No "fast cut" pacing — this is documentary, not action.
+  - The opening scene and the final payoff scene should be the longest (~85s+). Each gets full atmospheric weight.`
+  : `  - Vary durationSec by emotional intensity:
     * Intense / action / climax / tension scenes: 1.5-2.5 sec (fast cuts amplify urgency)
     * Reveal / surprise / dialogue beats: 2.5-3.5 sec (give the viewer time to register)
     * Establishing / contemplative / opening / final payoff scenes: 4-6 sec (let it breathe)
-  - The opening hook scene and the final payoff scene should typically be slightly LONGER than average (give them weight). Middle action/tension scenes should be shorter. This rhythm is what separates a viral Short from a flat one.
+  - The opening hook scene and the final payoff scene should typically be slightly LONGER than average (give them weight). Middle action/tension scenes should be shorter. This rhythm is what separates a viral Short from a flat one.`}
 
-ENDING (scene ${sceneCount}): land a twist, a moral, or an emotional gut-punch. Do NOT trail off. The last 5 seconds of a Short determine whether someone replays or follows.
+ENDING (scene ${sceneCount}): ${isLong
+  ? 'land on a quiet, reverent, "and so it remains" tone. The mystery still stands. The story is bigger than us. Examples: "And so the tomb stays sealed, the army stands silent, and the world is wise enough not to break it open." or "We may never know what they wrote. The script is still locked inside their own letters, waiting for whoever finally cracks it." Calm, weighty, atmospheric. Do NOT include any like/subscribe ask here — the final scene must land cleanly on the story.'
+  : 'land a twist, a moral, or an emotional gut-punch. Do NOT trail off. The last 5 seconds of a Short determine whether someone replays or follows.'}
+${isLong ? `
+MID-ROLL CTA (scene 3): the narration of Scene 3 MUST end with a SOFT, sleep-tier like ask in the channel's calm register. Append it after the scene's story content as a brief two-sentence aside. The wording must match this tone — quiet, non-intrusive, never "smash" / "hit the bell" / urgent. Use this exact phrasing (lightly adapt if the surrounding narration's punctuation needs it):
+
+  "…If you're finding this restful, the quiet tap of a thumbs-up is the only thing that tells the algorithm to find more listeners like you. No pressure. Settle back in."
+
+This goes ONLY in Scene 3, and ONLY at the very end of its narration field — not in the middle. The mood field for Scene 3 stays whatever the story content called for; the CTA inherits the calm of the surrounding lines. NO ask in any other scene. Trust that one calm mention is enough.` : ''}
 
 CRITICAL IMAGE-MODEL RULES (these prevent the most common SDXL failures):
 
@@ -219,7 +268,8 @@ Output the JSON object only. No prose before or after.`;
       composedPrompt: String(s.composedPrompt || '').trim(),
       narration: String(s.narration || '').trim(),
       mood: normaliseMood(s.mood),
-      durationSec: Math.max(2, Math.min(12, Number(s.durationSec) || 5)),
+      // Long-form allows up to 120s per scene; Shorts capped at 12s.
+      durationSec: Math.max(2, Math.min(isLong ? 120 : 12, Number(s.durationSec) || (isLong ? 60 : 5))),
       cast: Array.isArray(s.cast)
         ? s.cast
             .filter((r) => r && (typeof r === 'string' || r.id))

@@ -7,9 +7,12 @@ export function viewFromUrl(pathname) {
   if (!pathname || pathname === '/' || pathname === '/workflows') {
     return { page: 'workflows', workflowId: null };
   }
+  if (pathname === '/workflows-long') return { page: 'workflows-long', workflowId: null };
   if (pathname === '/settings') return { page: 'settings', workflowId: null };
-  // Wizard stage routes: /workflow/<id>/{script|images|narration|compile|upload}
-  const mStage = pathname.match(/^\/workflow\/([^/]+)\/(script|images|narration|compile|upload)\/?$/);
+  if (pathname === '/analytics') return { page: 'analytics', workflowId: null };
+  if (pathname === '/voice') return { page: 'voice', workflowId: null };
+  // Wizard stage routes: /workflow/<id>/{script|images|review|narration|compile|music|upload}
+  const mStage = pathname.match(/^\/workflow\/([^/]+)\/(script|images|review|narration|compile|music|upload)\/?$/);
   if (mStage) {
     return {
       page: mStage[2],
@@ -29,14 +32,22 @@ export function urlForView(view) {
       return view.workflowId ? `/workflow/${encodeURIComponent(view.workflowId)}` : '/workflows';
     case 'script':
     case 'images':
+    case 'review':
     case 'narration':
     case 'compile':
+    case 'music':
     case 'upload':
       return view.workflowId
         ? `/workflow/${encodeURIComponent(view.workflowId)}/${view.page}`
         : '/workflows';
     case 'settings':
       return '/settings';
+    case 'analytics':
+      return '/analytics';
+    case 'voice':
+      return '/voice';
+    case 'workflows-long':
+      return '/workflows-long';
     case 'workflows':
     default:
       return '/workflows';

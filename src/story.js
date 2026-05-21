@@ -27,6 +27,14 @@ const BASE_SEED = 9123487;
 // Prime-spaced seeds give visibly different latents per scene.
 const SEED_STEP = 7919;
 const STORY_SCENE_COUNT = parseInt(process.env.STORY_SCENE_COUNT || '20', 10);
+// Long-form: fewer scenes, longer per-scene narration. Each image holds
+// the screen ~72s with a slow parallax pan — Bedtime-Stories / Voices-of-
+// the-Past cadence. 10 × ~72s = ~12 min total.
+const LONG_FORM_SCENE_COUNT = parseInt(
+  process.env.LONG_FORM_SCENE_COUNT || '10',
+  10
+);
+const LONG_FORM_SECONDS_PER_SCENE = 72;
 
 /**
  * Per-scene TTS speed: combines the scene's mood (Claude-tagged during
@@ -50,39 +58,36 @@ const STORY_SCENE_COUNT = parseInt(process.env.STORY_SCENE_COUNT || '20', 10);
 // natural-sounding down to ~0.55x and up to ~1.25x; beyond that it starts
 // to drag or chipmunk. These values stay comfortably in range even after
 // stacking with the final-scene slowdown.
-const MOOD_SPEED = {
-  sad: 0.80,        // funeral pace — heavy, every word lands
-  tender: 0.86,     // soft, intimate, breathy
-  awe: 0.86,        // slow + weighty (cosmic moments)
-  tense: 0.92,      // tighter, withheld
-  hopeful: 0.96,    // slightly slower than neutral — reflective
-  neutral: 1.00,
-  excited: 1.12,    // brisk, urgent
-  triumphant: 1.08, // fast but grounded
-};
 // Global speed default when the workflow has no explicit voiceSettings.speed.
-// 1.15 = ~15% faster than Kokoro's natural pace; lands well under the 1.4
-// upper clamp even when stacked with excited (×1.12) or triumphant moods.
-// Override per-workflow by setting voiceSettings.speed in the UI.
-const DEFAULT_BASE_SPEED = parseFloat(process.env.TTS_BASE_SPEED || '1.15');
+// 1.0 = engine's natural pace. CosyVoice 2 is already tuned to documentary
+// narrator cadence out of the box, so 1.0× sounds right for history/mystery
+// content. Override per-workflow via the Narration tab's speed slider, or
+// globally via TTS_BASE_SPEED in .env if you want a faster (brisk) or
+// slower (sleep-story) feel.
+//
+// Mood is no longer mapped to a speed multiplier — CosyVoice 2 already
+// shapes pacing + inflection via natural-language instructions ("speak
+// in a sad, mournful tone…" etc.), so layering an extra speed change on
+// top fought the model's natural cadence. The scene's `mood` still gets
+// passed through to the TTS provider for instruction-based shaping; we
+// just no longer modify speed based on it here.
+const DEFAULT_BASE_SPEED = parseFloat(process.env.TTS_BASE_SPEED || '1.0');
 
 function sceneTtsSpeed(workflow, sceneIndex) {
+  // Single base default applies to both Shorts and Long-form — set via
+  // TTS_BASE_SPEED in .env (currently 1.14×). User can override per-workflow
+  // via the Narration tab's speed slider (workflow.voiceSettings.speed).
   const base = Number(workflow?.voiceSettings?.speed) || DEFAULT_BASE_SPEED;
   const scenes = workflow?.storyScenes || [];
   const total = scenes.length;
   if (total === 0) return base;
-  const mood = String(scenes[sceneIndex]?.mood || 'neutral').toLowerCase();
-  const moodMult = MOOD_SPEED[mood] ?? 1.0;
+  // Position-only slowdown: the final two beats get a touch slower so the
+  // ending has weight. Independent of mood — it's about narrative payoff.
   let posMult = 1.0;
-  // The closing scenes lean further into whatever mood they already are.
-  // A sad ending should crawl; a triumphant ending should still slow a touch
-  // for the final word to land. Final beats >= penultimate.
   if (sceneIndex === total - 1) posMult = 0.88;
   else if (sceneIndex === total - 2) posMult = 0.94;
-  // Clamp wide enough for an emotional ending (e.g. sad+final = 0.70x)
-  // but not so far that Kokoro distorts.
-  const speed = base * moodMult * posMult;
-  return Math.max(0.55, Math.min(1.4, speed));
+  const speed = base * posMult;
+  return Math.max(0.55, Math.min(1.75, speed));
 }
 
 /**
@@ -97,7 +102,17 @@ export async function prepareStoryScript(id) {
   await setProgress(id, 'Writing story script with Gemini…', 25);
   // Pull current Draw Things model so Gemini can tailor prompt style.
   const modelName = await getCurrentModel().catch(() => null);
-  const script = await generateStoryScript(w.prompt.trim(), STORY_SCENE_COUNT, { modelName });
+
+  // Long-form workflows get a different scene count + per-scene narration
+  // budget. The script generator branches on videoMode to switch between
+  // the punchy-Shorts and the slow-narration-documentary prompt shapes.
+  const isLong = w.videoMode === 'long';
+  const sceneCount = isLong ? LONG_FORM_SCENE_COUNT : STORY_SCENE_COUNT;
+  const script = await generateStoryScript(w.prompt.trim(), sceneCount, {
+    modelName,
+    videoMode: isLong ? 'long' : 'short',
+    targetSecondsPerScene: isLong ? LONG_FORM_SECONDS_PER_SCENE : null,
+  });
 
   // Build composedPrompt for each scene from cast + settings + scene refs.
   // Falls back to legacy (style + character + imagePrompt) if Claude didn't
@@ -198,25 +213,20 @@ export async function generateStoryAssets(id, workflowDirPath) {
       const imageBuf = await generateImage({
         prompt: fullPrompt,
         seed: BASE_SEED + i * SEED_STEP,
+        aspect: w.videoMode === 'long' ? 'landscape' : 'portrait',
       });
       await fs.writeFile(imagePath, imageBuf);
     }
 
     // -- TTS ---------------------------------------------------------------
+    // Narration is now ALWAYS user-triggered (Narration stage → Re-narrate).
+    // Per the explicit "never auto-narrate" rule, this loop no longer generates
+    // audio for scenes that lack a mp3. Compile will fail later with a clear
+    // message listing which scenes still need narration.
     if (await fileExists(audioPath)) {
       console.log(`[story ${id}] scene ${i + 1}: tts (cached)`);
-      await setProgress(
-        id,
-        `Scene ${i + 1}/${total} · narration cached, skipping…`,
-        sceneBase + slice / 3
-      );
     } else {
-      console.log(`[story ${id}] scene ${i + 1}: tts…`);
-      await setProgress(id, `Scene ${i + 1}/${total} · recording narration…`, sceneBase + slice / 3);
-      await speakToMp3(scene.narration, audioPath, {
-        voice: w.voiceSettings?.voice || undefined,
-        speed: sceneTtsSpeed(w, i),
-      });
+      console.log(`[story ${id}] scene ${i + 1}: narration missing (manual mode)`);
     }
     const audioInfo = await probe(audioPath).catch(() => ({ duration: scene.durationSec }));
     const speechDuration = audioInfo.duration || scene.durationSec;
@@ -247,6 +257,7 @@ export async function generateStoryAssets(id, workflowDirPath) {
         outputPath: videoPath,
         animPath,
         mood: scene.mood,
+        videoMode: w.videoMode || 'short',
       });
       await makeThumbnail(videoPath, thumbPath);
     }
@@ -315,7 +326,11 @@ export async function regenerateSceneImage(id, sceneIndex, workflowDirPath) {
   const animPath = path.join(workflowDirPath, `scene-${sceneIndex}-anim.mp4`);
 
   const seed = BASE_SEED + sceneIndex * SEED_STEP + (Date.now() % 7919);
-  const imageBuf = await generateImage({ prompt: fullPrompt, seed });
+  const imageBuf = await generateImage({
+    prompt: fullPrompt,
+    seed,
+    aspect: w.videoMode === 'long' ? 'landscape' : 'portrait',
+  });
   await fs.writeFile(imagePath, imageBuf);
 
   // Any prior AI-animated mp4 is stale.
@@ -411,7 +426,12 @@ export async function generateSceneVariants(id, sceneIndex, workflowDirPath, cou
     // reduced step count). The picked variant is regenerated at full
     // quality at compile time using the same (prompt, seed) so the final
     // image matches what was previewed.
-    const imageBuf = await generateImage({ prompt: variantPrompts[j], seed, quick: true });
+    const imageBuf = await generateImage({
+      prompt: variantPrompts[j],
+      seed,
+      quick: true,
+      aspect: w.videoMode === 'long' ? 'landscape' : 'portrait',
+    });
     const variantPath = path.join(workflowDirPath, `scene-${sceneIndex}-variant-${j}.png`);
     await fs.writeFile(variantPath, imageBuf);
     variants.push({
@@ -454,21 +474,11 @@ export async function generateAllSceneVariants(id, workflowDirPath, count = 5) {
   const scenes = w.storyScenes;
   const total = scenes.length;
 
-  // Kick TTS off in the background — independent of image gen, saves wall time.
-  const ttsPromise = (async () => {
-    for (let i = 0; i < total; i++) {
-      const audioPath = path.join(workflowDirPath, `scene-${i}.mp3`);
-      if (await fileExists(audioPath)) continue;
-      try {
-        await speakToMp3(scenes[i].narration, audioPath, {
-          voice: w.voiceSettings?.voice || undefined,
-          speed: sceneTtsSpeed(w, i),
-        });
-      } catch (err) {
-        console.warn(`[story ${id}] TTS scene ${i + 1} failed: ${err.message}`);
-      }
-    }
-  })();
+  // Narration is now ALWAYS user-triggered (Narration stage → Re-narrate).
+  // The background TTS loop that used to live here has been removed per the
+  // explicit "never auto-narrate" rule. Compile will fail later with a clear
+  // message if narration is missing.
+  const ttsPromise = Promise.resolve();
 
   // Sequentially generate variants per scene. Each call sets per-scene
   // progress; total progress is computed across all scenes.
@@ -595,7 +605,11 @@ export async function upgradePickedVariants(id, workflowDirPath) {
       `Upgrading scene ${i + 1} to full quality (${idx + 1}/${previewScenes.length})…`,
       Math.round(((idx + 1) / previewScenes.length) * 100)
     );
-    const buf = await generateImage({ prompt, seed });
+    const buf = await generateImage({
+      prompt,
+      seed,
+      aspect: w.videoMode === 'long' ? 'landscape' : 'portrait',
+    });
     const imagePath = path.join(workflowDirPath, `scene-${i}.png`);
     await fs.writeFile(imagePath, buf);
     // Prior parallax mp4 is stale.
@@ -626,6 +640,26 @@ export async function renderAllPickedSceneClips(id, workflowDirPath, options = {
   if (!w?.storyScenes?.length) throw new Error('no scenes');
 
   const scenes = w.storyScenes;
+
+  // Narration is user-triggered only. Pre-check: every scene with a picked
+  // image must also have an audio file before compile proceeds. Without
+  // this guard, the downstream compileStoryFinal concat would fail with a
+  // cryptic ffmpeg error. List the missing scenes by 1-indexed number so
+  // the user can act.
+  const missingNarration = [];
+  for (let i = 0; i < scenes.length; i++) {
+    const imagePath = path.join(workflowDirPath, `scene-${i}.png`);
+    const audioPath = path.join(workflowDirPath, `scene-${i}.mp3`);
+    if (!(await fileExists(imagePath))) continue; // no image picked yet, skip
+    if (!(await fileExists(audioPath))) missingNarration.push(i + 1);
+  }
+  if (missingNarration.length > 0) {
+    throw new Error(
+      `Narration missing for scene${missingNarration.length === 1 ? '' : 's'} ${missingNarration.join(', ')}. ` +
+      `Open the Narration stage and click 🔁 Re-narrate on the scene${missingNarration.length === 1 ? '' : 's'}, then try compile again.`
+    );
+  }
+
   const toRender = [];
   for (let i = 0; i < scenes.length; i++) {
     const imagePath = path.join(workflowDirPath, `scene-${i}.png`);
@@ -652,16 +686,10 @@ export async function renderAllPickedSceneClips(id, workflowDirPath, options = {
     if (needs) toRender.push(i);
   }
 
-  // Phase 1: upgrade preview-quality picks to full quality. Idempotent —
-  // scenes already at 'full' (or non-preview re-rolls) are skipped.
-  // Caller can skip this for clip-only re-renders.
-  if (!skipUpgrade) {
-    const upgradedIndices = await upgradePickedVariants(id, workflowDirPath);
-    for (const i of upgradedIndices) {
-      if (!toRender.includes(i)) toRender.push(i);
-    }
-    toRender.sort((a, b) => a - b);
-  }
+  // Auto-upgrade to full-quality is removed from compile entirely. The
+  // user explicitly triggers it via the "✨ Upgrade picks to full quality"
+  // button on the Review stage when they want it. Compile just uses
+  // whatever image is on disk (preview or full).
 
   if (toRender.length === 0) {
     await setProgress(id, 'All clips already up to date', 100);
@@ -710,6 +738,7 @@ export async function renderAllPickedSceneClips(id, workflowDirPath, options = {
       outputPath: videoPath,
       animPath,
       mood: scene.mood,
+      videoMode: w.videoMode || 'short',
     });
     await makeThumbnail(videoPath, thumbPath);
 
@@ -829,6 +858,7 @@ export async function rerenderSceneVideo(id, sceneIndex, workflowDirPath) {
     outputPath: videoPath,
     animPath,
     mood: scene.mood,
+    videoMode: w.videoMode || 'short',
   });
   await makeThumbnail(videoPath, thumbPath);
 
@@ -847,34 +877,107 @@ export async function rerenderSceneVideo(id, sceneIndex, workflowDirPath) {
  * from current scene.narration text, scene mp4s are re-rendered, and the
  * final concat is rebuilt by the caller.
  */
-export async function rerenderAudio(id, workflowDirPath) {
+export async function rerenderAudio(id, workflowDirPath, options = {}) {
   const w = await getWorkflow(id);
   if (!w?.storyScenes?.length) throw new Error('no story scenes to re-narrate');
   const scenes = w.storyScenes;
 
-  for (let i = 0; i < scenes.length; i++) {
-    const scene = scenes[i];
-    const imagePath = path.join(workflowDirPath, `scene-${i}.png`);
-    const audioPath = path.join(workflowDirPath, `scene-${i}.mp3`);
-    const videoPath = path.join(workflowDirPath, `clip-${i}.mp4`);
-    const thumbPath = path.join(workflowDirPath, `thumb-${i}.jpg`);
-    const animPath = path.join(workflowDirPath, `scene-${i}-anim.mp4`);
+  // Optional single-scene mode. When `sceneIndex` is a valid int, we only
+  // process that one scene — everything else is left alone. Used by the
+  // per-scene "Re-narrate this scene" button on the Narration stage.
+  const onlyIdx =
+    Number.isInteger(options.sceneIndex) && options.sceneIndex >= 0
+      ? options.sceneIndex
+      : null;
+  if (onlyIdx !== null && onlyIdx >= scenes.length) {
+    throw new Error(`scene ${onlyIdx} out of range (${scenes.length} scenes)`);
+  }
 
+  // Build the work list: every scene we should process AND that has an
+  // image on disk. (Scenes without images are skipped, mirroring the old
+  // sequential behaviour.)
+  const work = [];
+  for (let i = 0; i < scenes.length; i++) {
+    if (onlyIdx !== null && i !== onlyIdx) continue;
+    const imagePath = path.join(workflowDirPath, `scene-${i}.png`);
     if (!(await fileExists(imagePath))) {
       console.warn(`[story ${id}] scene ${i + 1}: no image, skipping`);
       continue;
     }
-
-    const pct = 5 + Math.round((i / scenes.length) * 85);
-    await setProgress(id, `Scene ${i + 1}/${scenes.length} · re-narrating…`, pct);
-
-    // Wipe stale audio so speakToMp3 regenerates from current narration text
-    // (which gets passed through the pronunciation glossary in tts.js).
-    await fs.rm(audioPath, { force: true }).catch(() => {});
-    await speakToMp3(scene.narration, audioPath, {
-      voice: w.voiceSettings?.voice || undefined,
-      speed: sceneTtsSpeed(w, i),
+    work.push({
+      i,
+      scene: scenes[i],
+      imagePath,
+      audioPath: path.join(workflowDirPath, `scene-${i}.mp3`),
+      videoPath: path.join(workflowDirPath, `clip-${i}.mp4`),
+      thumbPath: path.join(workflowDirPath, `thumb-${i}.jpg`),
+      animPath: path.join(workflowDirPath, `scene-${i}-anim.mp4`),
     });
+  }
+
+  // ── Phase 1: TTS in parallel ──────────────────────────────────────────
+  // ElevenLabs PAYG / Starter / Creator allow ~3-4 concurrent requests
+  // before rate limiting kicks in. Default to 3; override via
+  // TTS_CONCURRENCY env. Failures are captured per-scene — one bad scene
+  // doesn't abort the rest.
+  const TTS_CONCURRENCY = Math.max(
+    1,
+    Math.min(8, parseInt(process.env.TTS_CONCURRENCY || '3', 10))
+  );
+  let ttsCompleted = 0;
+  const ttsErrors = new Map(); // i → error message
+  await setProgress(
+    id,
+    `Recording narration in parallel (${TTS_CONCURRENCY} at a time)…`,
+    5
+  );
+
+  const ttsQueue = [...work];
+  const ttsWorkers = Array.from({ length: TTS_CONCURRENCY }, async () => {
+    while (ttsQueue.length > 0) {
+      const item = ttsQueue.shift();
+      if (!item) return;
+      const { i, scene, audioPath } = item;
+      try {
+        // Wipe stale audio so speakToMp3 regenerates from current narration
+        // text (which gets passed through the pronunciation glossary).
+        await fs.rm(audioPath, { force: true }).catch(() => {});
+        await speakToMp3(scene.narration, audioPath, {
+          voice: w.voiceSettings?.voice || undefined,
+          speed: sceneTtsSpeed(w, i),
+          mood: scene.mood || 'neutral',
+          videoMode: w.videoMode || 'short',
+        });
+      } catch (err) {
+        console.warn(`[story ${id}] TTS scene ${i + 1} failed: ${err.message}`);
+        ttsErrors.set(i, err.message);
+      } finally {
+        ttsCompleted++;
+        const pct = 5 + Math.round((ttsCompleted / work.length) * 40);
+        await setProgress(
+          id,
+          `Narration ${ttsCompleted}/${work.length} done…`,
+          pct
+        );
+      }
+    }
+  });
+  await Promise.all(ttsWorkers);
+
+  // ── Phase 2: clip rendering — serial ──────────────────────────────────
+  // Keep clip rendering one-at-a-time. ffmpeg + the depth-aware parallax
+  // Python helper are CPU/GPU-bound on the same hardware that just ran
+  // TTS; parallelising adds contention without saving wall time on Mac.
+  for (let n = 0; n < work.length; n++) {
+    const item = work[n];
+    const { i, scene, imagePath, audioPath, videoPath, thumbPath, animPath } = item;
+    // Skip clip render if this scene's TTS failed — there's no audio to
+    // render against. User will retry the scene via the per-scene Re-narrate
+    // button, which re-runs this whole path for that one scene.
+    if (ttsErrors.has(i)) continue;
+
+    const pct = 50 + Math.round((n / work.length) * 45);
+    await setProgress(id, `Scene ${i + 1}/${scenes.length} · rendering clip…`, pct);
 
     const audioInfo = await probe(audioPath).catch(() => ({ duration: scene.durationSec }));
     const speechDuration = audioInfo.duration || scene.durationSec;
@@ -889,6 +992,7 @@ export async function rerenderAudio(id, workflowDirPath) {
       outputPath: videoPath,
       animPath, // reuse Wan anim if it existed; otherwise parallax falls back
       mood: scene.mood,
+      videoMode: w.videoMode || 'short',
     });
     await makeThumbnail(videoPath, thumbPath);
 
@@ -905,6 +1009,18 @@ export async function rerenderAudio(id, workflowDirPath) {
     w.narrationUpdatedAt = new Date().toISOString();
     return w;
   });
+
+  // Surface any TTS failures so the user can see which scenes need a retry.
+  // The successful scenes are already on disk + their clips rendered, so
+  // partial progress is preserved. User can hit per-scene Re-narrate on the
+  // failed ones.
+  if (ttsErrors.size > 0) {
+    const failedScenes = [...ttsErrors.keys()].map((i) => i + 1).sort((a, b) => a - b);
+    const firstErr = [...ttsErrors.values()][0];
+    throw new Error(
+      `Narration failed for scene${failedScenes.length === 1 ? '' : 's'} ${failedScenes.join(', ')} (${ttsErrors.size}/${work.length}). First error: ${firstErr}. Other scenes completed — retry the failed ones via the per-scene Re-narrate button.`
+    );
+  }
 }
 
 /**
@@ -977,6 +1093,7 @@ export async function animateScene(id, sceneIndex, workflowDirPath) {
     outputPath: videoPath,
     animPath,
     mood: scene.mood,
+    videoMode: w.videoMode || 'short',
   });
   await makeThumbnail(videoPath, thumbPath);
 
