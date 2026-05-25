@@ -12,7 +12,7 @@ export function viewFromUrl(pathname) {
   if (pathname === '/analytics') return { page: 'analytics', workflowId: null };
   if (pathname === '/voice') return { page: 'voice', workflowId: null };
   // Wizard stage routes: /workflow/<id>/{script|images|review|narration|compile|music|upload}
-  const mStage = pathname.match(/^\/workflow\/([^/]+)\/(script|images|review|narration|compile|music|upload)\/?$/);
+  const mStage = pathname.match(/^\/workflow\/([^/]+)\/(script|images|review|narration|compile|music|polishing|upload)\/?$/);
   if (mStage) {
     return {
       page: mStage[2],
@@ -36,6 +36,7 @@ export function urlForView(view) {
     case 'narration':
     case 'compile':
     case 'music':
+    case 'polishing':
     case 'upload':
       return view.workflowId
         ? `/workflow/${encodeURIComponent(view.workflowId)}/${view.page}`
