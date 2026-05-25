@@ -11,6 +11,7 @@ import ReviewStage from './components/stages/ReviewStage.jsx';
 import NarrationStage from './components/stages/NarrationStage.jsx';
 import CompileStage from './components/stages/CompileStage.jsx';
 import MusicStage from './components/stages/MusicStage.jsx';
+import PolishingStage from './components/stages/PolishingStage.jsx';
 import SettingsPage from './components/SettingsPage.jsx';
 import AnalyticsDashboard from './components/AnalyticsDashboard.jsx';
 import VoiceStudio from './components/VoiceStudio.jsx';
@@ -205,7 +206,7 @@ export default function App() {
     if (view.page === 'voice') {
       return <VoiceStudio />;
     }
-    if (['script', 'images', 'review', 'narration', 'compile', 'music'].includes(view.page)) {
+    if (['script', 'images', 'review', 'narration', 'compile', 'music', 'polishing'].includes(view.page)) {
       const Stage = {
         script: ScriptStage,
         images: ImagesStage,
@@ -213,6 +214,7 @@ export default function App() {
         narration: NarrationStage,
         compile: CompileStage,
         music: MusicStage,
+        polishing: PolishingStage,
       }[view.page];
       return (
         <Stage

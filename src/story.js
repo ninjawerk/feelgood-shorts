@@ -26,7 +26,7 @@ async function fileExists(p) {
 const BASE_SEED = 9123487;
 // Prime-spaced seeds give visibly different latents per scene.
 const SEED_STEP = 7919;
-const STORY_SCENE_COUNT = parseInt(process.env.STORY_SCENE_COUNT || '20', 10);
+const STORY_SCENE_COUNT = parseInt(process.env.STORY_SCENE_COUNT || '10', 10);
 // Long-form: fewer scenes, longer per-scene narration. Each image holds
 // the screen ~72s with a slow parallax pan — Bedtime-Stories / Voices-of-
 // the-Past cadence. 10 × ~72s = ~12 min total.
@@ -75,8 +75,9 @@ const DEFAULT_BASE_SPEED = parseFloat(process.env.TTS_BASE_SPEED || '1.0');
 
 function sceneTtsSpeed(workflow, sceneIndex) {
   // Single base default applies to both Shorts and Long-form — set via
-  // TTS_BASE_SPEED in .env (currently 1.14×). User can override per-workflow
-  // via the Narration tab's speed slider (workflow.voiceSettings.speed).
+  // TTS_BASE_SPEED in .env (currently 1.0×, i.e. natural narrator pace).
+  // User can override per-workflow via the Narration tab's speed slider
+  // (workflow.voiceSettings.speed).
   const base = Number(workflow?.voiceSettings?.speed) || DEFAULT_BASE_SPEED;
   const scenes = workflow?.storyScenes || [];
   const total = scenes.length;
@@ -112,6 +113,7 @@ export async function prepareStoryScript(id) {
     modelName,
     videoMode: isLong ? 'long' : 'short',
     targetSecondsPerScene: isLong ? LONG_FORM_SECONDS_PER_SCENE : null,
+    contentTone: w.contentTone || (isLong ? 'sleep' : 'short'),
   });
 
   // Build composedPrompt for each scene from cast + settings + scene refs.
@@ -258,6 +260,7 @@ export async function generateStoryAssets(id, workflowDirPath) {
         animPath,
         mood: scene.mood,
         videoMode: w.videoMode || 'short',
+        contentTone: w.contentTone || 'sleep',
       });
       await makeThumbnail(videoPath, thumbPath);
     }
@@ -691,6 +694,55 @@ export async function renderAllPickedSceneClips(id, workflowDirPath, options = {
   // button on the Review stage when they want it. Compile just uses
   // whatever image is on disk (preview or full).
 
+  // Rebuild w.clips from the canonical on-disk state for every scene that
+  // already has both image and clip on disk. This is the recovery path
+  // after Regenerate Assets / Retry wipes w.clips=[] — without it,
+  // compileStoryFinal downstream receives an empty scenes array and fails
+  // with "Joining 0 narration tracks". Runs regardless of whether
+  // anything still needs rendering, so the cache-hit fast-path stays
+  // correct too.
+  const recovered = [];
+  for (let i = 0; i < scenes.length; i++) {
+    const imagePath = path.join(workflowDirPath, `scene-${i}.png`);
+    const clipPath = path.join(workflowDirPath, `clip-${i}.mp4`);
+    const audioPath = path.join(workflowDirPath, `scene-${i}.mp3`);
+    const thumbPath = path.join(workflowDirPath, `thumb-${i}.jpg`);
+    if (!(await fileExists(imagePath))) continue;
+    if (!(await fileExists(clipPath))) continue;
+    const audioInfo = await probe(audioPath).catch(() => ({
+      duration: scenes[i].durationSec,
+    }));
+    const speechDuration = audioInfo.duration || scenes[i].durationSec;
+    const duration = Math.max(2, speechDuration + 0.4);
+    recovered.push({
+      index: i,
+      type: 'story',
+      url: `story://${id}/scene-${i}`,
+      title: (scenes[i].narration || '').split(/[.!?]/)[0].slice(0, 80),
+      caption: scenes[i].narration,
+      imagePrompt: scenes[i].imagePrompt,
+      duration,
+      hasAudio: true,
+      videoPath: clipPath,
+      thumbPath,
+      imagePath,
+      audioPath,
+    });
+  }
+  if (recovered.length > 0) {
+    await updateWorkflow(id, (w) => {
+      const recoveredIdx = new Set(recovered.map((c) => c.index));
+      // Preserve any clips already in w.clips that we didn't re-derive
+      // (defensive — shouldn't happen in the wipe-and-recover case, but
+      // keeps this idempotent for normal cache-hit reruns).
+      w.clips = [
+        ...(w.clips || []).filter((x) => !recoveredIdx.has(x.index)),
+        ...recovered,
+      ].sort((a, b) => a.index - b.index);
+      return w;
+    });
+  }
+
   if (toRender.length === 0) {
     await setProgress(id, 'All clips already up to date', 100);
     return;
@@ -739,6 +791,7 @@ export async function renderAllPickedSceneClips(id, workflowDirPath, options = {
       animPath,
       mood: scene.mood,
       videoMode: w.videoMode || 'short',
+      contentTone: w.contentTone || 'sleep',
     });
     await makeThumbnail(videoPath, thumbPath);
 
@@ -859,6 +912,7 @@ export async function rerenderSceneVideo(id, sceneIndex, workflowDirPath) {
     animPath,
     mood: scene.mood,
     videoMode: w.videoMode || 'short',
+    contentTone: w.contentTone || 'sleep',
   });
   await makeThumbnail(videoPath, thumbPath);
 
@@ -947,6 +1001,7 @@ export async function rerenderAudio(id, workflowDirPath, options = {}) {
           speed: sceneTtsSpeed(w, i),
           mood: scene.mood || 'neutral',
           videoMode: w.videoMode || 'short',
+          contentTone: w.contentTone || 'sleep',
         });
       } catch (err) {
         console.warn(`[story ${id}] TTS scene ${i + 1} failed: ${err.message}`);
@@ -993,6 +1048,7 @@ export async function rerenderAudio(id, workflowDirPath, options = {}) {
       animPath, // reuse Wan anim if it existed; otherwise parallax falls back
       mood: scene.mood,
       videoMode: w.videoMode || 'short',
+      contentTone: w.contentTone || 'sleep',
     });
     await makeThumbnail(videoPath, thumbPath);
 
@@ -1094,6 +1150,7 @@ export async function animateScene(id, sceneIndex, workflowDirPath) {
     animPath,
     mood: scene.mood,
     videoMode: w.videoMode || 'short',
+    contentTone: w.contentTone || 'sleep',
   });
   await makeThumbnail(videoPath, thumbPath);
 

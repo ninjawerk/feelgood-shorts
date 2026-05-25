@@ -35,6 +35,8 @@ import {
   optimizeSDXLPrompts,
 } from './script-provider.js';
 import { buildComposedPrompt } from './prompt-builder.js';
+import { createTimelineLog, renderTimelineHtml } from './timeline.js';
+import { FREI0R_BY_ID } from './frei0r-registry.js';
 import { getCurrentModel } from './sources/drawthings.js';
 
 const CLIPS_PER_WORKFLOW = 5;
@@ -82,29 +84,73 @@ export async function createWorkflow({
   // every workflow created before this field existed.
   const vMode = videoMode === 'long' ? 'long' : 'short';
 
-  // Long-form workflows ship with a default music track + sleep-tier
-  // volume curve so the Music stage isn't empty by default. Track was
-  // hand-picked for sleep-history register (~5 min ambient). Curve =
-  // flat ~-25 dB with a soft 8s fade-in + 15s fade-out, calibrated for a
-  // 12 min target — the music stage's existing auto-extend logic stretches
-  // the last point if the actual rendered video runs longer.
-  const LONG_DEFAULT_MUSIC_PATH = path.resolve(
+  // Per-profile long-form narrator voice override + content tone.
+  //   - Bloom = sleep-tier (calm, slow, sleep contract). Default for new
+  //     channels. Falls through to ELEVENLABS_LONG_VOICE_ID.
+  //   - Stories of Reckoning = active/thriller tone for finance disasters.
+  //     Cold-open hooks, dramatic narration, captions on, music swells.
+  //     Different narrator voice + different script-writing prompt.
+  // Add new channels to PROFILE_LONG_FORM_CONFIG below.
+  const PROFILE_LONG_FORM_CONFIG = {
+    '9cab6dd7-42ab-48fc-bbdd-e4dcc117572a': {
+      voice: 'lcTLi9xWPS1iGUE7JXQO',
+      tone: 'active', // Stories of Reckoning
+    },
+    'd3318373-43cb-4a2c-a4f5-2bea6eafdd21': {
+      voice: 'pYDLV125o4CgqP8i49Lg',
+      tone: 'sleep', // Bloom
+    },
+  };
+  const profileCfg = PROFILE_LONG_FORM_CONFIG[resolvedProfileId];
+  const initialVoice =
+    vMode === 'long' && profileCfg?.voice ? profileCfg.voice : null;
+  // contentTone branches script + render + caption + music behavior.
+  // 'active' = exciting/suspense/cinematic. 'sleep' = calm/atmospheric.
+  // Only meaningful for long-form; Shorts always behave as their format
+  // expects (punchy by default).
+  const contentTone = vMode === 'long' ? (profileCfg?.tone || 'sleep') : 'short';
+
+  // Long-form workflows ship with a default music track + a tone-aware
+  // volume curve so the Music stage isn't empty by default.
+  //   - sleep tone: flat ~-25 dB with soft fade in/out (sleep contract)
+  //   - active tone: bolder bed (~-18 dB), slight pulse, no extreme
+  //     fades — keeps the listener leaning forward. User can still upload
+  //     a different track per-workflow.
+  const LONG_SLEEP_MUSIC_PATH = path.resolve(
     'data/music/leberch-soundscape.mp3'
   );
-  const defaultBackgroundMusic =
-    vMode === 'long'
-      ? {
-          path: LONG_DEFAULT_MUSIC_PATH,
-          curve: [
-            { t: 0, db: -50 },
-            { t: 8, db: -25 },
-            { t: 705, db: -25 },
-            { t: 720, db: -50 },
-          ],
-          loop: true,
-          offsetSec: 0,
-        }
-      : null;
+  const LONG_ACTIVE_MUSIC_PATH = path.resolve(
+    'data/music/reckoning-suspense.mp3'
+  );
+  let defaultBackgroundMusic = null;
+  if (vMode === 'long') {
+    if (contentTone === 'active') {
+      defaultBackgroundMusic = {
+        path: LONG_ACTIVE_MUSIC_PATH,
+        curve: [
+          { t: 0, db: -40 },
+          { t: 4, db: -18 },   // quick fade in
+          { t: 705, db: -18 }, // hold louder than sleep tier
+          { t: 720, db: -28 }, // short fade out (not to silence)
+        ],
+        loop: true,
+        offsetSec: 0,
+      };
+    } else {
+      // sleep-tier (Bloom default)
+      defaultBackgroundMusic = {
+        path: LONG_SLEEP_MUSIC_PATH,
+        curve: [
+          { t: 0, db: -50 },
+          { t: 8, db: -25 },
+          { t: 705, db: -25 },
+          { t: 720, db: -50 },
+        ],
+        loop: true,
+        offsetSec: 0,
+      };
+    }
+  }
 
   const workflow = {
     id,
@@ -118,6 +164,9 @@ export async function createWorkflow({
     outputPathBase: null,
     soundEffects: [],
     soundEffectsApplied: false,
+    // Text / image overlays composited onto the video during compile.
+    // Editable in the Polishing stage timeline. Phase 1 = text only.
+    visualEffects: [],
     youtube: null,
     overrides: {},
     profileId: resolvedProfileId,
@@ -125,8 +174,9 @@ export async function createWorkflow({
     rankingTopic: '',
     sourceMode: mode,
     videoMode: vMode,
+    contentTone,
     storyContext: null,
-    voiceSettings: { voice: null, speed: null },
+    voiceSettings: { voice: initialVoice, speed: null },
     backgroundMusic: defaultBackgroundMusic,
   };
   await saveWorkflow(workflow);
@@ -461,13 +511,42 @@ async function renderWorkflow(id) {
           narration: scene.narration || c.caption || '',
         };
       });
-    await compileStoryFinal({
+    // Timeline logger: passed through every compile stage so the final
+    // timeline.html can show video / narration / room-tone / music / SFX /
+    // captions tracks together. Story workflows only — legacy compilation
+    // path doesn't generate a timeline.
+    w._timeline = createTimelineLog({
+      workflowId: id,
+      videoMode: w.videoMode || 'short',
+      contentTone: w.contentTone || 'sleep',
+    });
+    const compileResult = await compileStoryFinal({
       workflowDir: dir,
       scenes: sceneAssets,
       outputPath: basePath,
       onProgress: (label, percent) => setProgress(id, label, percent),
       videoMode: w.videoMode || 'short',
+      contentTone: w.contentTone || 'sleep',
+      timeline: w._timeline,
+      visualEffects: w.visualEffects || [],
     });
+    // Snapshot the per-scene clip durations that went INTO this compile.
+    // Used by the Polishing timeline so scene boundaries stay aligned
+    // with what's actually in the playing mp4 even if the user later
+    // re-renders scenes without re-compiling.
+    if (compileResult && Array.isArray(compileResult.compiledClipDurations)) {
+      w.compiledClipDurations = compileResult.compiledClipDurations;
+    }
+    if (w._timeline) {
+      for (const v of w.visualEffects || []) {
+        w._timeline.add('visuals', {
+          start: v.atSeconds,
+          end: v.atSeconds + (v.durationSec || 3),
+          label: (v.text || '').slice(0, 24),
+          meta: { fontSize: v.fontSize, color: v.color, xPct: v.xPct, yPct: v.yPct, layer: v.layer },
+        });
+      }
+    }
   } else {
     await renderCompilation({
       workflowDir: dir,
@@ -487,6 +566,17 @@ async function renderWorkflow(id) {
   if (sfxList.length > 0) {
     preMusicPath = path.join(OUTPUT_DIR, `${id}-with-sfx.mp4`);
     await mixSoundEffects({ basePath, sfxList, outputPath: preMusicPath });
+    if (w._timeline) {
+      for (const sfx of sfxList) {
+        const sfxDur = (await probe(sfx.filePath).catch(() => ({ duration: 1 }))).duration || 1;
+        w._timeline.add('sfx', {
+          start: sfx.atSeconds,
+          end: sfx.atSeconds + sfxDur,
+          label: path.basename(sfx.filePath).replace(/\.[^.]+$/, ''),
+          meta: { volumeDb: sfx.volumeDb },
+        });
+      }
+    }
   }
   const bgm = w.backgroundMusic;
   if (bgm?.path) {
@@ -498,6 +588,28 @@ async function renderWorkflow(id) {
       loop: bgm.loop !== false,
       outputPath: finalPath,
     });
+    if (w._timeline) {
+      const finalDur = (await probe(finalPath).catch(() => ({ duration: w._timeline.durationSec }))).duration || w._timeline.durationSec;
+      w._timeline.add('music', {
+        start: Number(bgm.offsetSec) || 0,
+        end: finalDur,
+        label: path.basename(bgm.path),
+        meta: {
+          loop: bgm.loop !== false,
+          curve: bgm.curve || [],
+        },
+      });
+      // Annotate the envelope inflection points as zero-width markers so
+      // the viewer sees WHERE the music ducks/swells happen.
+      for (const pt of bgm.curve || []) {
+        w._timeline.add('music', {
+          start: pt.t,
+          end: pt.t,
+          label: `${pt.db.toFixed(0)} dB`,
+          color: '#fb923c',
+        });
+      }
+    }
   } else {
     // No music — preMusicPath becomes the final output.
     if (preMusicPath !== finalPath) {
@@ -507,6 +619,20 @@ async function renderWorkflow(id) {
       await fs.copyFile(basePath, finalPath);
     }
   }
+
+  // Write the timeline HTML next to the workflow dir so it's easy to find
+  // alongside scene assets. Self-contained inline SVG — open in a browser.
+  if (w._timeline) {
+    try {
+      const timelinePath = path.join(dir, 'timeline.html');
+      const html = renderTimelineHtml(w._timeline);
+      await fs.writeFile(timelinePath, html, 'utf8');
+      console.log(`[workflow ${id}] timeline.html written to ${timelinePath}`);
+    } catch (err) {
+      console.warn(`[workflow ${id}] failed to write timeline.html: ${err.message}`);
+    }
+  }
+
   const fw = await getWorkflow(id);
   fw.status = 'done';
   fw.progress = null;
@@ -515,6 +641,13 @@ async function renderWorkflow(id) {
   fw.soundEffectsApplied = true;
   fw.renderedAt = new Date().toISOString();
   fw.compiledAt = fw.renderedAt;
+  // Persist the per-scene duration snapshot taken at compile time. The
+  // Polishing timeline keys scene boundaries off this so the dashed lines
+  // line up with what's actually in the playing mp4, regardless of later
+  // re-narration or re-rendering on disk.
+  if (w.compiledClipDurations) {
+    fw.compiledClipDurations = w.compiledClipDurations;
+  }
   await saveWorkflow(fw);
 }
 
@@ -758,8 +891,8 @@ export async function patchWorkflow(id, patch) {
           : Array.isArray(cur.tags)
             ? cur.tags
             : [],
-        style: String(patch.storyContext.style ?? cur.style ?? '').slice(0, 400).trim(),
-        character: String(patch.storyContext.character ?? cur.character ?? '').slice(0, 400).trim(),
+        style: String(patch.storyContext.style ?? cur.style ?? '').slice(0, 1500).trim(),
+        character: String(patch.storyContext.character ?? cur.character ?? '').slice(0, 1500).trim(),
         qualityHints: String(patch.storyContext.qualityHints ?? cur.qualityHints ?? '')
           .slice(0, 300)
           .trim(),
@@ -771,8 +904,8 @@ export async function patchWorkflow(id, patch) {
       const prevScenes = w.storyScenes || [];
       w.storyScenes = patch.storyScenes.map((s, idx) => {
         const prev = prevScenes[idx] || {};
-        const incomingComposed = String(s.composedPrompt || '').slice(0, 1000).trim();
-        const incomingImagePrompt = String(s.imagePrompt || '').slice(0, 500).trim();
+        const incomingComposed = String(s.composedPrompt || '').slice(0, 2000).trim();
+        const incomingImagePrompt = String(s.imagePrompt || '').slice(0, 1000).trim();
         // The client now owns the "is this manual?" decision per scene —
         // it knows whether the user typed in the composedPrompt textarea
         // vs. just round-tripped the previously-rebuilt value. Server-side
@@ -789,7 +922,11 @@ export async function patchWorkflow(id, patch) {
         imagePrompt: incomingImagePrompt,
         composedPrompt: incomingComposed,
         composedPromptManual: manual,
-        narration: String(s.narration || '').slice(0, 600).trim(),
+        // Long-form sleep + active narrations regularly run 800-1200 chars
+        // per scene (6-9 sentences). Old 600-char cap silently truncated
+        // long-form scripts mid-sentence on any UI save. 3000 = plenty of
+        // headroom even for the chattiest narrator.
+        narration: String(s.narration || '').slice(0, 3000).trim(),
         mood: (() => {
           const allowed = ['neutral','tender','sad','tense','awe','excited','triumphant','hopeful'];
           const v = String(s.mood || prev.mood || 'neutral').toLowerCase().trim();
@@ -852,9 +989,273 @@ export async function patchWorkflow(id, patch) {
           sfxId: String(s.sfxId || ''),
           atSeconds: Math.max(0, Number(s.atSeconds) || 0),
           volumeDb: Math.max(-30, Math.min(12, Number(s.volumeDb) || 0)),
+          // layer is purely a UI organisation field — audio mix plays all
+          // SFX simultaneously regardless. 0-7 covers the practical max
+          // (8 stacked layers is already extreme for a short).
+          layer: Math.max(0, Math.min(7, Math.round(Number(s.layer) || 0))),
         }))
         .filter((s) => s.sfxId);
       w.soundEffectsApplied = false;
+    }
+    if (Array.isArray(patch.visualEffects)) {
+      // Phase 1: text overlays. Phase 3: lightEffect (animated lighting
+      // applied to a region of a specific scene). Both stored in this
+      // array; the renderer dispatches on `type` at compile.
+      // Position-style fields are percentages of the output frame so
+      // the same overlay sits in the same relative spot for Shorts
+      // (1080×1920) and long-form (3840×2160).
+      const VALID_PATTERNS = new Set([
+        'steady', 'breathe', 'pulse', 'candle', 'crt',
+        'fluorescent-stutter', 'lightning',
+      ]);
+      w.visualEffects = patch.visualEffects
+        .map((v, i) => {
+          const type = String(v.type || 'text').toLowerCase();
+          const baseId = String(v.id || `vfx-${Date.now().toString(36)}-${i}`);
+          const atSeconds = Math.max(0, Number(v.atSeconds) || 0);
+          const layer = Math.max(0, Math.min(7, Math.round(Number(v.layer) || 0)));
+          if (type === 'text') {
+            const text = String(v.text || '').slice(0, 200);
+            if (!text.trim()) return null;
+            return {
+              id: baseId,
+              type,
+              atSeconds,
+              durationSec: Math.max(0.3, Math.min(30, Number(v.durationSec) || 3)),
+              text,
+              fontSize: Math.max(16, Math.min(300, Math.round(Number(v.fontSize) || 64))),
+              xPct: Math.max(0, Math.min(1, Number(v.xPct) ?? 0.5)),
+              yPct: Math.max(0, Math.min(1, Number(v.yPct) ?? 0.75)),
+              color: /^#[0-9a-fA-F]{6}$/.test(String(v.color || ''))
+                ? String(v.color)
+                : '#ffffff',
+              fontWeight: v.fontWeight === 'bold' ? 'bold' : 'normal',
+              bg: !!v.bg,
+              layer,
+            };
+          }
+          if (type === 'lighteffect') {
+            // Animated lighting overlay on a region of a target scene.
+            // Glow PNG is generated by /light-effect/render-glow and the
+            // resulting filename is stored here. Mask coords are kept so
+            // the user can regenerate the glow after editing.
+            //
+            // Mask shape can be EITHER a rectangle (maskRect) OR an
+            // arbitrary polygon (maskPolygon: array of {xPct, yPct}).
+            // When polygon points are present, the server uses a
+            // client-rendered alpha PNG (maskImagePath) as the mask;
+            // the rect is kept as a fallback / bounding-box reference.
+            const targetSceneIdx = Math.max(0, Math.min(99, Math.round(Number(v.targetSceneIdx) || 0)));
+            const mask = (v.maskRect && typeof v.maskRect === 'object') ? v.maskRect : {};
+            const rawPoly = Array.isArray(v.maskPolygon) ? v.maskPolygon : [];
+            const maskPolygon = rawPoly
+              .map((p) => ({
+                xPct: Math.max(0, Math.min(1, Number(p?.xPct) || 0)),
+                yPct: Math.max(0, Math.min(1, Number(p?.yPct) || 0)),
+              }))
+              .slice(0, 64); // sanity cap — 64 vertices is more than enough
+            return {
+              id: baseId,
+              type: 'lightEffect',
+              atSeconds,
+              durationSec: Math.max(0.3, Math.min(30, Number(v.durationSec) || 3)),
+              targetSceneIdx,
+              maskRect: {
+                xPct: Math.max(0, Math.min(1, Number(mask.xPct) ?? 0.4)),
+                yPct: Math.max(0, Math.min(1, Number(mask.yPct) ?? 0.4)),
+                wPct: Math.max(0.01, Math.min(1, Number(mask.wPct) ?? 0.2)),
+                hPct: Math.max(0.01, Math.min(1, Number(mask.hPct) ?? 0.2)),
+              },
+              maskPolygon: maskPolygon.length >= 3 ? maskPolygon : [],
+              maskImagePath: String(v.maskImagePath || ''), // sidecar PNG for polygon masks
+              feather: Math.max(0, Math.min(150, Math.round(Number(v.feather) || 24))),
+              brightness: Math.max(-0.3, Math.min(1.0, Number(v.brightness) ?? 0.35)),
+              saturation: Math.max(0, Math.min(2.5, Number(v.saturation) ?? 1.25)),
+              warmth: Math.max(-1, Math.min(1, Number(v.warmth) ?? 0)),
+              spill: Math.max(0, Math.min(1, Number(v.spill) ?? 0.3)),
+              pattern: VALID_PATTERNS.has(String(v.pattern || '').toLowerCase())
+                ? String(v.pattern).toLowerCase()
+                : 'breathe',
+              intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              glowImagePath: String(v.glowImagePath || ''), // set by /render-glow
+              layer,
+            };
+          }
+          // ─── COLOR TINT (region) ───────────────────────────────
+          // Push a masked region toward a target hue. Same brush UX
+          // as lightEffect. Persists the mask PNG for compile.
+          if (type === 'colortint') {
+            const mask = (v.maskRect && typeof v.maskRect === 'object') ? v.maskRect : {};
+            return {
+              id: baseId,
+              type: 'colorTint',
+              atSeconds,
+              durationSec: Math.max(0.3, Math.min(60, Number(v.durationSec) || 3)),
+              targetSceneIdx: Math.max(0, Math.min(99, Math.round(Number(v.targetSceneIdx) || 0))),
+              maskRect: {
+                xPct: Math.max(0, Math.min(1, Number(mask.xPct) ?? 0.4)),
+                yPct: Math.max(0, Math.min(1, Number(mask.yPct) ?? 0.4)),
+                wPct: Math.max(0.01, Math.min(1, Number(mask.wPct) ?? 0.2)),
+                hPct: Math.max(0.01, Math.min(1, Number(mask.hPct) ?? 0.2)),
+              },
+              maskImagePath: String(v.maskImagePath || ''),
+              feather: Math.max(0, Math.min(150, Math.round(Number(v.feather) || 24))),
+              hue: Math.max(-180, Math.min(180, Number(v.hue) ?? 0)),
+              satBoost: Math.max(-1, Math.min(1, Number(v.satBoost) ?? 0.3)),
+              pattern: VALID_PATTERNS.has(String(v.pattern || '').toLowerCase())
+                ? String(v.pattern).toLowerCase()
+                : 'steady',
+              intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              tintImagePath: String(v.tintImagePath || ''),
+              layer,
+            };
+          }
+          // ─── SELECTIVE DESATURATE (region) ─────────────────────
+          // Region stays color; everything outside drains to grey.
+          // Famous "red coat in Schindler's List" effect.
+          if (type === 'selectivedesaturate') {
+            const mask = (v.maskRect && typeof v.maskRect === 'object') ? v.maskRect : {};
+            return {
+              id: baseId,
+              type: 'selectiveDesaturate',
+              atSeconds,
+              durationSec: Math.max(0.3, Math.min(60, Number(v.durationSec) || 3)),
+              targetSceneIdx: Math.max(0, Math.min(99, Math.round(Number(v.targetSceneIdx) || 0))),
+              maskRect: {
+                xPct: Math.max(0, Math.min(1, Number(mask.xPct) ?? 0.4)),
+                yPct: Math.max(0, Math.min(1, Number(mask.yPct) ?? 0.4)),
+                wPct: Math.max(0.01, Math.min(1, Number(mask.wPct) ?? 0.2)),
+                hPct: Math.max(0.01, Math.min(1, Number(mask.hPct) ?? 0.2)),
+              },
+              maskImagePath: String(v.maskImagePath || ''),
+              feather: Math.max(0, Math.min(150, Math.round(Number(v.feather) || 24))),
+              // 0.0 = no desaturation (no-op), 1.0 = outside is fully greyscale
+              amount: Math.max(0, Math.min(1, Number(v.amount) ?? 1.0)),
+              pattern: VALID_PATTERNS.has(String(v.pattern || '').toLowerCase())
+                ? String(v.pattern).toLowerCase()
+                : 'steady',
+              intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              desatImagePath: String(v.desatImagePath || ''),
+              layer,
+            };
+          }
+          // ─── VIGNETTE (full-frame) ─────────────────────────────
+          // Darkened edges, no mask. Radius + darkness sliders.
+          if (type === 'vignette') {
+            return {
+              id: baseId,
+              type: 'vignette',
+              atSeconds,
+              durationSec: Math.max(0.3, Math.min(60, Number(v.durationSec) || 3)),
+              // 0..1; tighter (smaller) = harsher fall-off
+              radius: Math.max(0.2, Math.min(1.0, Number(v.radius) ?? 0.55)),
+              // 0..1; max darkness at the corner pixels
+              darkness: Math.max(0, Math.min(1, Number(v.darkness) ?? 0.55)),
+              pattern: VALID_PATTERNS.has(String(v.pattern || '').toLowerCase())
+                ? String(v.pattern).toLowerCase()
+                : 'breathe',
+              intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              layer,
+            };
+          }
+          // ─── RED FLASH (full-frame) ────────────────────────────
+          // Color overlay, full frame, flicker pattern. Color is a hex
+          // string ('#ff0000' default) so the same effect type covers
+          // red/white/cyan/etc. shock flashes.
+          if (type === 'colorflash') {
+            return {
+              id: baseId,
+              type: 'colorFlash',
+              atSeconds,
+              durationSec: Math.max(0.1, Math.min(10, Number(v.durationSec) || 0.5)),
+              color: /^#[0-9a-fA-F]{6}$/.test(String(v.color || ''))
+                ? String(v.color)
+                : '#ff2020',
+              pattern: VALID_PATTERNS.has(String(v.pattern || '').toLowerCase())
+                ? String(v.pattern).toLowerCase()
+                : 'lightning',
+              intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 0.7)),
+              layer,
+            };
+          }
+          // ─── ATMOSPHERICS (rain / snow / fog, full-frame) ───────
+          // Procedural particle overlay generated at compile time via
+          // ffmpeg's noise + blur filters. density controls grain
+          // amount, speed scales the temporal noise rate, color tints
+          // the particles (white default, warm for embers, etc.).
+          if (type === 'rain' || type === 'snow' || type === 'fog') {
+            return {
+              id: baseId,
+              type,
+              atSeconds,
+              durationSec: Math.max(0.3, Math.min(60, Number(v.durationSec) || 5)),
+              density: Math.max(0, Math.min(1, Number(v.density) ?? 0.5)),
+              speed: Math.max(0.2, Math.min(3, Number(v.speed) ?? 1)),
+              color: /^#[0-9a-fA-F]{6}$/.test(String(v.color || ''))
+                ? String(v.color)
+                : (type === 'fog' ? '#cfd8dc' : '#ffffff'),
+              // assetPath = atmospherics library filename (e.g. atm-uuid.mp4).
+              // When set, compile uses the real video loop with blend=screen.
+              // When empty, falls back to procedural noise (current behaviour).
+              assetPath: String(v.assetPath || ''),
+              pattern: VALID_PATTERNS.has(String(v.pattern || '').toLowerCase())
+                ? String(v.pattern).toLowerCase()
+                : 'steady',
+              intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 0.7)),
+              layer,
+            };
+          }
+          // ─── SCREEN SHAKE (full-frame) ─────────────────────────
+          // Time-varying x/y offset for impact / earthquake beats.
+          // Magnitude = max offset in % of frame dim.
+          if (type === 'screenshake') {
+            return {
+              id: baseId,
+              type: 'screenShake',
+              atSeconds,
+              durationSec: Math.max(0.1, Math.min(10, Number(v.durationSec) || 0.6)),
+              magnitude: Math.max(0, Math.min(0.1, Number(v.magnitude) ?? 0.025)),
+              frequency: Math.max(1, Math.min(40, Number(v.frequency) ?? 18)),
+              pattern: VALID_PATTERNS.has(String(v.pattern || '').toLowerCase())
+                ? String(v.pattern).toLowerCase()
+                : 'steady',
+              intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              layer,
+            };
+          }
+          // ─── FREI0R (full-frame plugin filter) ─────────────────
+          // Generic dispatch to any registered frei0r plugin.
+          // `plugin` is the slug from FREI0R_BY_ID; `params` is an
+          // object {paramName: 0..1}. We clamp per the registry
+          // entry's declared min/max and drop unknown keys so a
+          // malformed patch can't smuggle ffmpeg args.
+          if (type === 'frei0r') {
+            const def = FREI0R_BY_ID[String(v.plugin || '').toLowerCase()];
+            if (!def) return null;
+            const params = {};
+            for (const p of def.params) {
+              const raw = v.params?.[p.name];
+              const num = (raw === undefined || raw === null) ? p.default : Number(raw);
+              const clamped = Math.max(p.min, Math.min(p.max, Number.isFinite(num) ? num : p.default));
+              params[p.name] = clamped;
+            }
+            return {
+              id: baseId,
+              type: 'frei0r',
+              plugin: def.id,
+              atSeconds,
+              durationSec: Math.max(0.1, Math.min(60, Number(v.durationSec) || 3)),
+              params,
+              pattern: VALID_PATTERNS.has(String(v.pattern || '').toLowerCase())
+                ? String(v.pattern).toLowerCase()
+                : 'steady',
+              intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              layer,
+            };
+          }
+          return null;
+        })
+        .filter(Boolean);
     }
     // Background music: a track path + volume-envelope curve. Pass
     // `null` to clear. The curve is an array of breakpoints [{t, db}].

@@ -2,6 +2,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { probe } from './downloader.js';
+import { patternExpression } from './light-effects.js';
+import { FREI0R_BY_ID, frei0rFilterString, frei0rSpawnEnv } from './frei0r-registry.js';
 
 const FONT = '/System/Library/Fonts/Supplemental/Impact.ttf';
 // Default output dims:
@@ -63,12 +65,17 @@ export function videoEncoderArgs(videoMode = 'short', tier = 'final') {
   const bitrate = isLong
     ? (tier === 'final' ? '25M' : '20M')
     : (tier === 'final' ? '8M'  : '6M');
+  // NOTE on -allow_sw: previously we passed `-allow_sw 1` so VT could
+  // fall back to software inside its own pipeline. With the newer
+  // homebrew-ffmpeg/ffmpeg 8.x build that flag combo started returning
+  // "Could not open encoder before EOF" (-22 Invalid argument) at
+  // session-open time, blocking the whole compile. Dropping it gets us
+  // back to a working VT path on the new ffmpeg without losing real
+  // hardware acceleration. If you hit VT issues on older ffmpegs you
+  // can force software with `FFMPEG_SOFTWARE_ENCODE=1`.
   return [
     '-c:v', 'h264_videotoolbox',
     '-b:v', bitrate,
-    // -allow_sw 1 lets VT fall back to software within its own pipeline
-    // if the hardware path errors mid-encode (rare, but resilient).
-    '-allow_sw', '1',
     '-profile:v', 'high',
     '-pix_fmt', 'yuv420p',
     '-r', '30',
@@ -78,7 +85,11 @@ const CLIP_SECONDS = 7;
 
 function run(cmd, args) {
   return new Promise((resolve, reject) => {
-    const p = spawn(cmd, args);
+    // All ffmpeg invocations get FREI0R_PATH injected so frei0r plugins
+    // resolve regardless of how the binary was built / where Homebrew
+    // dropped them. python3 calls don't care about the extra env var.
+    const env = cmd === 'ffmpeg' ? frei0rSpawnEnv() : process.env;
+    const p = spawn(cmd, args, { env });
     let stderr = '';
     p.stderr.on('data', (d) => (stderr += d.toString()));
     p.on('error', reject);
@@ -639,16 +650,15 @@ export async function renderStoryScene({
   animPath,
   mood = 'neutral',
   videoMode = 'short',
+  contentTone = 'sleep',
 }) {
   const { width: outW, height: outH } = outputDims(videoMode);
-  // The clip's video length must match the scene's audio length so the
-  // concatenated silent video lines up with the concatenated narration
-  // audio. For long-form we add a 2s tail so there's a breathable pause
-  // between scenes — the last 1.5s of that tail fades to black for a
-  // gentle scene transition. compileStoryFinal pads the audio with
-  // matching silence so total audio == total video.
+  // Tail-pad + fade only applies to SLEEP-tier long-form (calm pacing,
+  // breathable pause between scenes). Active-tier long-form keeps snappy
+  // back-to-back cuts. Shorts get no tail either.
+  const isSleepLong = videoMode === 'long' && contentTone === 'sleep';
   const speech = Math.max(0.5, speechDuration || duration);
-  const tailPadSec = videoMode === 'long' ? 2.0 : 0;
+  const tailPadSec = isSleepLong ? 2.0 : 0;
   const clipDuration = speech + tailPadSec;
   const dir = path.dirname(outputPath);
   const stem = path.basename(outputPath, '.mp4');
@@ -699,32 +709,26 @@ export async function renderStoryScene({
     inputArgs = [...inputPre, '-i', motionPath];
     videoFilter = `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},setsar=1`;
   } else {
-    // Ken-burns fallback on the still image.
-    const frames = Math.max(60, Math.round(clipDuration * 30));
-    inputArgs = ['-loop', '1', '-framerate', '30', '-i', imagePath];
-    // For long-form, the zoom rate lerps across the FULL clip duration
-    // (so the image is gently still drifting at the very end). Max zoom
-    // 1.10 — softer than Shorts' 1.15. For Shorts we keep the original
-    // capped zoom because clips are short and the cap rarely triggers.
+    // STATIC still image — no ken-burns, no parallax. The scene image
+    // is shown unchanged for the full clip duration. This is a hard
+    // requirement for compile-time light effects (Tier C glow overlay)
+    // because the glow PNG is generated in the image's original pixel
+    // space — any camera motion would shift the lit region off the
+    // underlying light source.
+    //
+    // Long-form sleep-tier still gets the fade-in / fade-out at scene
+    // boundaries so transitions don't flash between scenes.
     const isLong = videoMode === 'long';
-    const ZOOM_END = isLong ? 1.10 : 1.15;
-    const zExpr = isLong
-      ? `1+${((ZOOM_END - 1) / frames).toFixed(8)}*on`
-      : `min(1+0.0008*on,${ZOOM_END})`;
-    // Long-form: fade in from black at the start (0.8s) AND fade out to
-    // black over the last ~1.5s of the tail. Without the fade-in, scenes
-    // would snap from black (end of previous scene's fade) straight to
-    // full brightness — visible flash between every clip. Both fades
-    // chained together give a clean black-to-image-to-black per scene.
+    inputArgs = ['-loop', '1', '-framerate', '30', '-i', imagePath, '-t', clipDuration.toFixed(3)];
     const fadeFilter =
       isLong && tailPadSec > 0
         ? `,fade=in:st=0:d=0.8:color=black,fade=out:st=${(speech + 0.3).toFixed(3)}:d=${(tailPadSec - 0.5).toFixed(3)}:color=black`
         : '';
     videoFilter =
       [
-        `[0:v]scale=${outW * 2}:${outH * 2}:force_original_aspect_ratio=increase:flags=lanczos`,
-        `crop=${outW * 2}:${outH * 2}`,
-        `zoompan=z='${zExpr}':d=${frames}:s=${outW}x${outH}:fps=30:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'`,
+        `[0:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos`,
+        `crop=${outW}:${outH}`,
+        'fps=30',
         'setsar=1',
       ].join(',') + fadeFilter;
   }
@@ -861,22 +865,43 @@ function chunkWordsForCaptions(words, opts = {}) {
  *
  *   scenes: [{ index, videoPath (silent mp4), audioPath, narration }, ...]
  */
-export async function compileStoryFinal({ workflowDir, scenes, outputPath, onProgress, videoMode = 'short' }) {
+export async function compileStoryFinal({ workflowDir, scenes, outputPath, onProgress, videoMode = 'short', contentTone = 'sleep', timeline = null, visualEffects = [] }) {
   const { width: outW, height: outH } = outputDims(videoMode);
   const sorted = [...scenes].sort((a, b) => a.index - b.index);
   const report = (label, percent) => {
     if (typeof onProgress === 'function') onProgress(label, percent);
   };
 
+  // Sleep-tier long-form = calm pacing with breathable pauses between
+  // scenes. Active-tier long-form = snappy back-to-back cuts (no tail pad).
+  // Captions are KEPT for active long-form (helps engagement on retention-
+  // critical thriller content) but skipped for sleep-tier.
+  const isSleepLong = videoMode === 'long' && contentTone === 'sleep';
+  const isActiveLong = videoMode === 'long' && contentTone === 'active';
+
+  // SNAPSHOT per-scene durations at compile time. The compiled mp4 has
+  // each scene clip concat'd back-to-back, so the boundary between scenes
+  // i and i+1 falls at sum(clipDur[0..i]). We persist this snapshot back
+  // to the workflow so the Polishing timeline always reflects what's in
+  // the actual mp4 — even if the user later re-narrates or re-renders
+  // scenes without re-compiling. Without this, scene-N.mp3 / clip-N.mp4
+  // on disk drift away from what the player actually plays.
+  const compiledClipDurations = [];
+  for (const s of sorted) {
+    const dur = (await probe(s.videoPath).catch(() => ({ duration: 0 }))).duration || 0;
+    compiledClipDurations.push(+dur.toFixed(3));
+  }
+
   await report(`Joining ${sorted.length} narration tracks…`, 5);
   // 1. Concat audio tracks back-to-back. Re-encode to a single mp3 so the
   // result is one stream with no per-scene boundary glitches.
   //
-  // For long-form, pad each scene's audio with 2 seconds of trailing
-  // silence so the narration has a breathable pause between scenes
-  // — matching the 2-second tail in renderStoryScene's video output.
-  // Total audio length stays equal to total video length, no sync drift.
-  const audioTailPadSec = videoMode === 'long' ? 2.0 : 0;
+  // For sleep-tier long-form, pad each scene's audio with 2 seconds of
+  // trailing silence so the narration has a breathable pause between
+  // scenes — matching the 2-second tail in renderStoryScene's video
+  // output. Total audio length stays equal to total video length, no
+  // sync drift. Active-tier and Shorts skip this for tighter pacing.
+  const audioTailPadSec = isSleepLong ? 2.0 : 0;
   let audioSourcePaths = sorted.map((s) => s.audioPath);
   const paddedTempFiles = [];
   if (audioTailPadSec > 0) {
@@ -901,12 +926,82 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
   const audioListBody =
     audioSourcePaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`).join('\n') + '\n';
   await fs.writeFile(audioListPath, audioListBody, 'utf8');
-  const fullAudioPath = path.join(workflowDir, '_compile-audio.mp3');
+  const narrationConcatPath = path.join(workflowDir, '_compile-audio.mp3');
   await run('ffmpeg', [
     '-y', '-f', 'concat', '-safe', '0', '-i', audioListPath,
     '-c:a', 'libmp3lame', '-b:a', '192k', '-ar', '48000', '-ac', '2',
-    fullAudioPath,
+    narrationConcatPath,
   ]);
+
+  // Per-scene narration spans for the timeline. Walk the original (un-padded)
+  // mp3 durations so the timeline shows real speech bounds, not padded ones.
+  let nCursor = 0;
+  for (let i = 0; i < sorted.length; i++) {
+    const dur = (await probe(sorted[i].audioPath).catch(() => ({ duration: 0 }))).duration || 0;
+    if (timeline) {
+      timeline.add('narration', {
+        start: nCursor,
+        end: nCursor + dur,
+        label: `S${i + 1} narration`,
+        meta: { audioPath: path.basename(sorted[i].audioPath), durationSec: +dur.toFixed(2) },
+      });
+    }
+    nCursor += dur + audioTailPadSec;
+  }
+
+  // Mix a low-level room-tone bed UNDER the narration. Always-on quiet
+  // ambient hiss (-38 dB) — defeats voice-clone detectors and humanises the
+  // TTS so the listener doesn't get the clinical "zero-noise-floor" sound
+  // every AI narration channel has. Loops the source if the narration is
+  // longer than the tone file.
+  const totalNarrDur = (await probe(narrationConcatPath).catch(() => ({ duration: 0 }))).duration || 0;
+  const roomTonePath = path.resolve('data/ambient/room-tone.mp3');
+  let fullAudioPath = narrationConcatPath;
+  const roomToneTempPath = path.join(workflowDir, '_compile-audio-tone.mp3');
+  try {
+    await fs.access(roomTonePath);
+    await report('Layering ambient room tone under narration…', 18);
+    await run('ffmpeg', [
+      '-y',
+      '-i', narrationConcatPath,
+      '-stream_loop', '-1', '-i', roomTonePath,
+      '-filter_complex',
+        // Trim tone to narration length, drop -38 dB, mix at full narration weight.
+        `[1:a]atrim=duration=${totalNarrDur.toFixed(3)},volume=-38dB[tone];` +
+        `[0:a][tone]amix=inputs=2:normalize=0:duration=first[a]`,
+      '-map', '[a]',
+      '-c:a', 'libmp3lame', '-b:a', '192k', '-ar', '48000', '-ac', '2',
+      roomToneTempPath,
+    ]);
+    fullAudioPath = roomToneTempPath;
+    if (timeline) {
+      timeline.add('roomtone', {
+        start: 0,
+        end: totalNarrDur,
+        label: 'Ambient room-tone bed (-38 dB)',
+        meta: { source: path.basename(roomTonePath) },
+      });
+      timeline.note('Room-tone bed mixed under narration at -38 dB to humanise TTS noise floor.');
+    }
+  } catch {
+    if (timeline) timeline.note('No data/ambient/room-tone.mp3 present — skipping ambient bed.');
+  }
+
+  // Per-scene video clip spans for the timeline. Same cursor logic as
+  // narration, using the scene's source-clip duration.
+  if (timeline) {
+    let vCursor = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      const dur = (await probe(sorted[i].videoPath).catch(() => ({ duration: 0 }))).duration || 0;
+      timeline.add('video', {
+        start: vCursor,
+        end: vCursor + dur,
+        label: `S${i + 1}`,
+        meta: { clip: path.basename(sorted[i].videoPath), durationSec: +dur.toFixed(2) },
+      });
+      vCursor += dur;
+    }
+  }
 
   await report('Joining scene videos…', 25);
   // 2. Concat silent video clips with stream copy — they were all rendered
@@ -921,15 +1016,15 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
     '-c', 'copy', silentCompiledPath,
   ]);
 
-  // Captions are great for Shorts (silent mobile scrolling) but bad for
-  // long-form documentary / sleep content — active viewers find them
-  // distracting and sleep viewers don't see them at all. Skip the whole
-  // Whisper-align → chunk → drawtext pipeline when videoMode='long'.
+  // Captions are great for Shorts (silent mobile scrolling) and for
+  // active-tier long-form (thriller content benefits from keyword
+  // emphasis on screen). Skipped for sleep-tier long-form — those viewers
+  // have their eyes closed and on-screen text breaks the calm register.
   // Declared at outer scope so the cleanup block below can reach it
   // regardless of whether the captions branch ran.
   let vf = 'null';
   let chunkFiles = [];
-  if (videoMode !== 'long') {
+  if (!isSleepLong) {
     await report('Aligning words with audio (Whisper)…', 40);
     // 3. Whisper alignment over the FULL audio — perfect continuous timing.
     const useWhisper = (process.env.WHISPER_ALIGN || 'true').toLowerCase() !== 'false';
@@ -986,19 +1081,316 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
       ].join(':')
     );
     vf = drawFilters.length ? drawFilters.join(',') : 'null';
+    if (timeline) {
+      for (const c of chunks) {
+        timeline.add('captions', {
+          start: c.start,
+          end: c.end,
+          label: c.text.length > 28 ? c.text.slice(0, 26) + '…' : c.text,
+        });
+      }
+    }
   } else {
     await report('Skipping captions (long-form)…', 70);
   }
 
+  // Visual-effect overlays (text only in Phase 1). Each event becomes a
+  // drawtext filter with an `enable=between(t,start,end)` gate so it only
+  // shows during its window. Position is stored as % of frame — we
+  // resolve to absolute pixel x,y here using the output dims.
+  // Text is written to a sidecar txt file (same trick as captions) so we
+  // don't have to escape colons / commas / quotes inline. Stored under
+  // _compile-vfx-N.txt and cleaned up in the cleanup block at the end.
+  const vfxFiles = [];
+  if (Array.isArray(visualEffects) && visualEffects.length > 0) {
+    const vfxFilters = [];
+    for (let i = 0; i < visualEffects.length; i++) {
+      const v = visualEffects[i];
+      if (v.type !== 'text') continue;
+      const text = String(v.text || '').trim();
+      if (!text) continue;
+      const cf = path.join(workflowDir, `_compile-vfx-${i}.txt`);
+      await fs.writeFile(cf, text, 'utf8');
+      vfxFiles.push(cf);
+      const fs_ = Math.max(16, Math.min(300, Number(v.fontSize) || 64));
+      const xPct = Math.max(0, Math.min(1, Number(v.xPct) ?? 0.5));
+      const yPct = Math.max(0, Math.min(1, Number(v.yPct) ?? 0.75));
+      const color = /^#[0-9a-fA-F]{6}$/.test(String(v.color || ''))
+        ? String(v.color)
+        : '#ffffff';
+      const start = Math.max(0, Number(v.atSeconds) || 0);
+      const dur = Math.max(0.3, Math.min(30, Number(v.durationSec) || 3));
+      const end = start + dur;
+      const drawParts = [
+        `drawtext=fontfile=${FONT}`,
+        `textfile=${cf}`,
+        'reload=0',
+        `enable='between(t,${start.toFixed(3)},${end.toFixed(3)})'`,
+        `fontcolor=${color}`,
+        `fontsize=${fs_}`,
+        `x=w*${xPct.toFixed(4)}-text_w/2`,
+        `y=h*${yPct.toFixed(4)}-text_h/2`,
+        'borderw=4',
+        'bordercolor=black@0.85',
+      ];
+      if (v.bg) {
+        drawParts.push('box=1', 'boxcolor=black@0.55', 'boxborderw=18');
+      }
+      vfxFilters.push(drawParts.join(':'));
+    }
+    if (vfxFilters.length > 0) {
+      vf = vf === 'null' ? vfxFilters.join(',') : `${vf},${vfxFilters.join(',')}`;
+      if (timeline) {
+        timeline.note(`${vfxFilters.length} visual effect${vfxFilters.length === 1 ? '' : 's'} composited via drawtext.`);
+      }
+    }
+  }
+
+  // Film grain + per-workflow color drift to break SDXL's signature gloss
+  // and defeat invisible image-watermark fingerprints. The drift is
+  // deterministic from the workflow folder name so re-compiling the same
+  // workflow keeps a consistent look across renders. Grain is mild — just
+  // enough to look like 35mm film rather than pristine digital.
+  const seedStr = path.basename(workflowDir);
+  let seedNum = 0;
+  for (let i = 0; i < seedStr.length; i++) seedNum = (seedNum * 31 + seedStr.charCodeAt(i)) >>> 0;
+  const drift = (mag) => +((((seedNum = (seedNum * 1664525 + 1013904223) >>> 0) / 0xffffffff) * 2 - 1) * mag).toFixed(3);
+  const hueShift = drift(4);       // ±4°
+  const satMul = +(1 + drift(0.06)).toFixed(3); // ±6%
+  const bright = drift(0.025);     // ±0.025
+  const humanizeFilter = `noise=alls=8:allf=t+u,eq=brightness=${bright}:saturation=${satMul},hue=h=${hueShift}`;
+  vf = vf === 'null' ? humanizeFilter : `${vf},${humanizeFilter}`;
+  if (timeline) {
+    timeline.note(
+      `Film grain: noise=8 (temporal+uniform). Color drift: hue ${hueShift > 0 ? '+' : ''}${hueShift}°, saturation ×${satMul}, brightness ${bright > 0 ? '+' : ''}${bright}. Seeded from workflow id for re-compile stability.`
+    );
+  }
+
+  // ─── Full-frame visual effects (no extra inputs needed) ──────────
+  // Vignette, colorFlash, screenShake — these append to the main video
+  // filter chain (`vf`) BEFORE we get to the overlay-based light/tint
+  // path below. They are time-gated via `enable=between(t,...)` so
+  // they're only active in their window.
+  for (const e of (visualEffects || [])) {
+    if (e.type === 'vignette') {
+      // Radial darkening at edges. `vignette` filter takes an angle
+      // (radius proxy) and a "mode" for evaluating per-frame (allows
+      // expression). We use `eval=frame` so the intensity can vary
+      // over time. The pattern lives in `darkness` via a coefficient.
+      const start = Number(e.atSeconds) || 0;
+      const end = start + (Number(e.durationSec) || 3);
+      // angle 0..PI/2; bigger = more aggressive fall-off. Map our 0..1
+      // radius (1=loose, 0.2=tight) to the angle.
+      const angle = (1 - (Number(e.radius) ?? 0.55) * 0.7).toFixed(3);
+      const intensity = (Number(e.intensity) ?? 1) * (Number(e.darkness) ?? 0.55);
+      // Pattern modulation: bake into a multiplier expression that
+      // ramps 0→intensity over the window via pattern, 0 outside.
+      const pat = patternExpression(e.pattern, start, intensity);
+      const gated = `if(between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})\\,${pat}\\,0)`;
+      // vignette filter blends like (1 - ratio * darknessExpr). We use
+      // a custom approach: overlay a black-vignette via blend that
+      // honours our gated pattern. Simpler: drawtext is per-frame
+      // capable... actually `vignette` filter accepts `a` (angle) and
+      // `mode` but NOT a time-varying intensity. To get time-varying,
+      // wrap with blend or use eq.brightness with edge masking. We
+      // approximate using `vignette=angle=A:eval=frame` and bracket it
+      // with `enable=`, then a SECOND filter blends the vignetted
+      // copy at fractional alpha to honour the pattern intensity.
+      const vfxStep = `format=rgba,vignette=a=${angle}:eval=frame:dither=0:mode=forward,format=yuv420p`;
+      // Wrap with `enable` for time gating + use eq.brightness offset
+      // to scale the darkness by the pattern intensity. Simplest robust
+      // path: use blend with a black frame at alpha=gated*darkness.
+      // Pragmatic implementation: append a chain that fades a vignette
+      // mask over the base using blend.
+      const chain = `split=2[vf_orig][vf_dark];[vf_dark]vignette=a=${angle}:eval=frame[vf_v];[vf_orig][vf_v]blend=all_expr='A*(1-${gated})+B*${gated}'`;
+      vf = vf === 'null' ? chain : `${vf},${chain}`;
+      if (timeline) timeline.note(`Vignette ${start.toFixed(2)}–${end.toFixed(2)}s (radius=${e.radius}, darkness=${e.darkness}).`);
+    } else if (e.type === 'colorFlash') {
+      const start = Number(e.atSeconds) || 0;
+      const end = start + (Number(e.durationSec) || 0.5);
+      const color = (e.color || '#ff2020').replace('#', '0x');
+      const intensity = Number(e.intensity) ?? 0.7;
+      const pat = patternExpression(e.pattern, start, intensity);
+      // Layer a constant-color frame over the base via blend with the
+      // gated pattern as the mix coefficient.
+      // We use `geq` to generate a same-size colored canvas dynamically.
+      // Simpler: drawbox with c=color@A and enable= for fixed-alpha
+      // bursts, OR blend with a constant color image. Let's use blend
+      // with a generated constant via `color=` source... but that needs
+      // an input. The cleanest pure-filter path: drawbox covering the
+      // whole frame at the gated alpha.
+      // drawbox doesn't support expression for color alpha, so we use
+      // `format=rgba,geq=r='if(between(t,S,E),COLOR_R + (R-COLOR_R)*(1-pat),R)'...`
+      // — but that's per-pixel slow at 4K. Alternative: use the `tblend`
+      // chain... actually the cleanest is a `colorchannelmixer` won't
+      // work with expressions either.
+      // Going with `geq` per-pixel: small cost since R/G/B(X,Y) is cheap.
+      const cr = parseInt(color.slice(2,4),16);
+      const cg = parseInt(color.slice(4,6),16);
+      const cb = parseInt(color.slice(6,8),16);
+      const gated = `if(between(T\\,${start.toFixed(3)}\\,${end.toFixed(3)})\\,${pat}\\,0)`;
+      const chain = `format=rgb24,geq=r='r(X,Y)*(1-(${gated}))+${cr}*(${gated})':g='g(X,Y)*(1-(${gated}))+${cg}*(${gated})':b='b(X,Y)*(1-(${gated}))+${cb}*(${gated})'`;
+      vf = vf === 'null' ? chain : `${vf},${chain}`;
+      if (timeline) timeline.note(`Color flash ${start.toFixed(2)}–${end.toFixed(2)}s (${e.color}).`);
+    } else if (e.type === 'screenShake') {
+      const start = Number(e.atSeconds) || 0;
+      const end = start + (Number(e.durationSec) || 0.6);
+      const mag = Number(e.magnitude) ?? 0.025;
+      const freq = Number(e.frequency) ?? 18;
+      const intensity = Number(e.intensity) ?? 1;
+      // pad the frame with mirror borders, then shift the read window
+      // x/y by sin(t*freq)/cos(t*freq) * magnitude * intensity. Outside
+      // the window: offset = 0.
+      const gateMul = `(between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})*${intensity.toFixed(3)})`;
+      const dxExpr = `sin(t*${(freq * 2 * Math.PI).toFixed(3)})*iw*${mag.toFixed(4)}*${gateMul}`;
+      const dyExpr = `cos(t*${(freq * 2.7 * Math.PI).toFixed(3)})*ih*${mag.toFixed(4)}*${gateMul}`;
+      // Pad with 6% of frame on each side then crop with offset
+      const padPctW = Math.max(0.04, mag * 1.5);
+      const padPctH = Math.max(0.04, mag * 1.5);
+      const chain = `pad=iw*${(1 + 2 * padPctW).toFixed(3)}:ih*${(1 + 2 * padPctH).toFixed(3)}:iw*${padPctW.toFixed(3)}:ih*${padPctH.toFixed(3)}:color=black,crop=iw/${(1 + 2 * padPctW).toFixed(3)}:ih/${(1 + 2 * padPctH).toFixed(3)}:(iw*${padPctW.toFixed(3)})+(${dxExpr}):(ih*${padPctH.toFixed(3)})+(${dyExpr})`;
+      vf = vf === 'null' ? chain : `${vf},${chain}`;
+      if (timeline) timeline.note(`Screen shake ${start.toFixed(2)}–${end.toFixed(2)}s (mag=${mag}, freq=${freq}Hz).`);
+    } else if (e.type === 'frei0r') {
+      // Generic frei0r plugin pass. The ffmpeg `frei0r=` filter supports
+      // timeline editing via `enable=`, so we gate to the effect's window.
+      // We don't time-vary the params (frei0r itself doesn't accept
+      // expressions for plugin params) — `intensity` modulates a blend
+      // mix between the original frame and the filtered one so the
+      // pattern still has visible effect on/off behaviour.
+      const def = FREI0R_BY_ID[e.plugin];
+      if (def) {
+        const start = Number(e.atSeconds) || 0;
+        const end = start + (Number(e.durationSec) || 3);
+        const f = frei0rFilterString(e); // e.g. "frei0r=hueshift0r:0.5"
+        const intensity = Math.max(0, Math.min(1, Number(e.intensity) ?? 1));
+        if (intensity >= 0.999) {
+          // Full strength — apply the plugin directly with time gating.
+          const chain = `split=2[fr_orig][fr_src];[fr_src]${f}:enable='between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})'[fr_fx];[fr_orig][fr_fx]overlay=enable='between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})'`;
+          vf = vf === 'null' ? chain : `${vf},${chain}`;
+        } else {
+          // Blend original + filtered at `intensity` mix.
+          const pat = patternExpression(e.pattern, start, intensity);
+          const gated = `if(between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})\\,${pat}\\,0)`;
+          const chain = `split=2[fr_orig][fr_src];[fr_src]${f}[fr_fx];[fr_orig][fr_fx]blend=all_expr='A*(1-(${gated}))+B*(${gated})'`;
+          vf = vf === 'null' ? chain : `${vf},${chain}`;
+        }
+        if (timeline) timeline.note(`frei0r ${def.name} ${start.toFixed(2)}–${end.toFixed(2)}s (intensity=${intensity.toFixed(2)}).`);
+      }
+    }
+  }
+
+  // ─── Region overlay effects (extra PNG inputs needed) ────────────
+  // Light flicker, color tint, and selective desaturate all use the
+  // same overlay-with-mask pattern. Each effect type pre-generates a
+  // "treated" PNG (the modified pixels + the mask in the alpha channel)
+  // at modal-render time. At compile time we add the PNG as an extra
+  // input and chain an overlay with geq-modulated alpha.
+  //
+  // Light flicker: glow PNG (brighter+colored inside mask, transparent outside)
+  // Color tint:    tint PNG (hue-shifted inside mask, transparent outside)
+  // Selective desat: desat PNG (greyscale OUTSIDE the user's mask, transparent inside)
+  //
+  // Light-effect overlays. Each `lightEffect` brings its own glow PNG
+  // (RGBA, alpha-transparent outside the mask). We add the PNG as an
+  // extra ffmpeg input, then build a filter_complex that chains:
+  //
+  //   [0:v] base-chain (text overlays, grain, drift)  →  [base]
+  //   [base][glow0_anim] overlay  →  [t0]
+  //   [t0]  [glow1_anim] overlay  →  [t1]
+  //   …
+  //   [tN-1][glowN_anim] overlay  →  [v]
+  //
+  // Each glow_anim is the glow PNG with its alpha channel modulated by
+  // the flicker-pattern expression — geq with T-based math. Outside the
+  // [start, end] window the pattern returns 0 so the overlay is invisible.
+  // Region overlay effects (light, color tint, selective desaturate) all
+  // share the same overlay+animated-alpha pattern. Each carries its own
+  // pre-rendered PNG (glowImagePath / tintImagePath / desatImagePath).
+  const regionOverlayFx = [];
+  const regionInputs = [];
+  for (const e of (visualEffects || [])) {
+    let assetPath = null;
+    let isAtm = false; // atmospheric video loop (rain/snow/fog) — use blend=screen, looped input
+    if (e.type === 'lightEffect' && e.glowImagePath) assetPath = e.glowImagePath;
+    else if (e.type === 'colorTint' && e.tintImagePath) assetPath = e.tintImagePath;
+    else if (e.type === 'selectiveDesaturate' && e.desatImagePath) assetPath = e.desatImagePath;
+    else if ((e.type === 'rain' || e.type === 'snow' || e.type === 'fog') && e.assetPath) {
+      // Atmospherics asset lives in the shared library (data/atmospherics).
+      assetPath = path.resolve('data/atmospherics', e.assetPath);
+      isAtm = true;
+    }
+    if (!assetPath) continue;
+    const resolved = path.isAbsolute(assetPath) ? assetPath : path.join(workflowDir, assetPath);
+    try {
+      await fs.access(resolved);
+      // Atmospherics need -stream_loop -1 so a short MP4 loops to cover
+      // the full effect window.
+      if (isAtm) regionInputs.push('-stream_loop', '-1');
+      regionInputs.push('-i', resolved);
+      regionOverlayFx.push({ ...e, _resolvedAssetPath: resolved, _isAtm: isAtm });
+    } catch {
+      console.warn(`[compile] ${e.type} ${e.id} skipped — asset missing: ${resolved}`);
+    }
+  }
+  if (timeline && regionOverlayFx.length > 0) {
+    const byType = regionOverlayFx.reduce((acc, e) => { acc[e.type] = (acc[e.type] || 0) + 1; return acc; }, {});
+    timeline.note(`${regionOverlayFx.length} region overlay${regionOverlayFx.length === 1 ? '' : 's'}: ${Object.entries(byType).map(([t, n]) => `${n} ${t}`).join(', ')}.`);
+  }
+
+  let filterComplex;
+  if (regionOverlayFx.length === 0) {
+    filterComplex = `[0:v]${vf}[v]`;
+  } else {
+    const parts = [`[0:v]${vf}[base]`];
+    let curLabel = 'base';
+    for (let li = 0; li < regionOverlayFx.length; li++) {
+      const e = regionOverlayFx[li];
+      const inputIdx = 2 + li; // 0=video, 1=audio, 2+ = overlays
+      const start = Number(e.atSeconds) || 0;
+      const end = start + (Number(e.durationSec) || 3);
+      const pattern = patternExpression(e.pattern, start, e.intensity);
+      const nextLabel = li === regionOverlayFx.length - 1 ? 'v' : `t${li}`;
+      if (e._isAtm) {
+        // Atmospheric video loop — scale to output dims, then blend with
+        // screen mode (so the loop's BLACK pixels contribute nothing
+        // and only the bright particles add light). Time-gated via
+        // overlay's enable= so it only mixes during the effect window.
+        // We use a pre-mix opacity multiplier (geq on the loop's alpha)
+        // so the pattern modulates intensity smoothly across the
+        // window even though blend=screen is binary on/off via enable.
+        const alphaExpr = `(${pattern})*255`;
+        parts.push(
+          `[${inputIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=lanczos,crop=${outW}:${outH},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${alphaExpr}'[ov${li}]`
+        );
+        parts.push(`[${curLabel}][ov${li}]blend=all_mode=screen:enable='between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})':shortest=0[${nextLabel}]`);
+      } else {
+        // Region overlay (light / tint / desat) — animated alpha via
+        // geq with the pattern math. Mask alpha from the input PNG
+        // multiplies pattern intensity so only the masked region is
+        // affected.
+        const alphaExpr = `if(between(T\\,${start.toFixed(3)}\\,${end.toFixed(3)})\\,(${pattern})*alpha(X\\,Y)\\,0)`;
+        parts.push(
+          `[${inputIdx}:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${alphaExpr}'[ov${li}]`
+        );
+        parts.push(`[${curLabel}][ov${li}]overlay=0:0:format=auto[${nextLabel}]`);
+      }
+      curLabel = nextLabel;
+    }
+    filterComplex = parts.join(';');
+  }
+  // Keep `lightInputs` name compatible with the existing -i splat below.
+  const lightInputs = regionInputs;
+
   await report('Burning captions + encoding final mp4…', 80);
-  // 6. Final pass: silent video + full audio + captions → output.
+  // 6. Final pass: silent video + full audio + captions + light fx → output.
   // Encoder args resolved by helper — VideoToolbox HW on macOS, libx264
   // elsewhere.
   await run('ffmpeg', [
     '-y',
     '-i', silentCompiledPath,
     '-i', fullAudioPath,
-    '-filter_complex', `[0:v]${vf}[v]`,
+    ...lightInputs,
+    '-filter_complex', filterComplex,
     '-map', '[v]',
     '-map', '1:a',
     ...videoEncoderArgs(videoMode, 'final'),
@@ -1014,17 +1406,21 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
   // Clean up intermediates. chunkFiles is empty when captions were skipped
   // (long-form path), populated when captions were burned (Shorts path).
   // paddedTempFiles is non-empty only when long-form audio padding ran.
+  // narrationConcatPath is the pre-roomtone narration; fullAudioPath is the
+  // post-roomtone mix (possibly the same file when room tone wasn't found).
   for (const f of [
     audioListPath,
     videoListPath,
+    narrationConcatPath,
     fullAudioPath,
     silentCompiledPath,
     ...chunkFiles,
     ...paddedTempFiles,
+    ...vfxFiles,
   ]) {
     await fs.rm(f, { force: true }).catch(() => {});
   }
-  return outputPath;
+  return { outputPath, compiledClipDurations };
 }
 
 /**

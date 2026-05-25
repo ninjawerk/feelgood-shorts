@@ -11,18 +11,24 @@ function authHeaders() {
 }
 
 /**
- * Search Freesound for short SFX. Filters by duration (≤ 8s) to keep the
- * library focused on soundboard-style clips, not full songs.
+ * Search Freesound. `maxDurationSec` caps result duration — pick the
+ * right ceiling for the use case:
+ *   ≤8   = transient SFX (door slam, phone ring, vault clank)
+ *   ≤30  = medium hits + short stingers + ambience swells (default)
+ *   ≤120 = long ambience beds, music loops, field recordings
+ *   0    = no cap, return everything Freesound returns
  */
-export async function searchFreesound(query, { page = 1, pageSize = 20 } = {}) {
+export async function searchFreesound(query, { page = 1, pageSize = 20, maxDurationSec = 30 } = {}) {
   const params = new URLSearchParams({
     query,
-    filter: 'duration:[0 TO 8]',
     sort: 'rating_desc',
     page: String(page),
     page_size: String(pageSize),
     fields: 'id,name,license,duration,previews,username,tags,description',
   });
+  if (maxDurationSec && maxDurationSec > 0) {
+    params.set('filter', `duration:[0 TO ${maxDurationSec}]`);
+  }
   const res = await fetch(`${BASE}/search/text/?${params}`, { headers: authHeaders() });
   if (!res.ok) throw new Error(`Freesound search ${res.status}: ${await res.text()}`);
   const json = await res.json();
