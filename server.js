@@ -5,6 +5,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import fs from 'node:fs';
+import { promises as fsp } from 'node:fs';
 import { spawn as spawnChild } from 'node:child_process';
 import {
   startCosyVoiceManager,
@@ -667,6 +668,291 @@ app.post('/api/workflows/:id/apply-sfx', async (req, res) => {
   }
 });
 
+// Light-effect helpers (Polishing → + Add Light Effect).
+// auto-detect scans the picked scene image for the brightest connected
+// region; render-glow produces the PNG that the compile-time overlay
+// uses, with mask + brightness + saturation + warmth + spill baked in.
+app.post('/api/workflows/:id/light-effect/auto-detect', async (req, res) => {
+  try {
+    const { autoDetectBrightRegion } = await import('./src/light-effects.js');
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    const sceneIdx = Math.max(0, Math.min((w.storyScenes?.length || 1) - 1, Number(req.body?.sceneIdx) || 0));
+    const dir = path.resolve('data/workflows', w.id);
+    const imgPath = path.join(dir, `scene-${sceneIdx}.png`);
+    if (!fs.existsSync(imgPath)) return res.status(404).json({ error: `scene-${sceneIdx}.png not on disk yet` });
+    const result = await autoDetectBrightRegion(imgPath);
+    res.json({ sceneIdx, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/workflows/:id/light-effect/render-glow', async (req, res) => {
+  try {
+    const { renderGlowPass } = await import('./src/light-effects.js');
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    const body = req.body || {};
+    const sceneIdx = Math.max(0, Math.min((w.storyScenes?.length || 1) - 1, Number(body.sceneIdx) || 0));
+    const dir = path.resolve('data/workflows', w.id);
+    const imgPath = path.join(dir, `scene-${sceneIdx}.png`);
+    if (!fs.existsSync(imgPath)) return res.status(404).json({ error: `scene-${sceneIdx}.png not on disk yet` });
+    const effectId = String(body.effectId || `lfx-${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '');
+
+    // If the client sent a base64 PNG mask (polygon mode), save it as a
+    // sidecar file and pass its path to renderGlowPass. The grayscale
+    // mask defines which pixels of the source get lit. We accept either
+    // a raw base64 string or a `data:image/png;base64,...` data URL.
+    let maskImagePath = '';
+    if (body.maskPngBase64) {
+      const raw = String(body.maskPngBase64).replace(/^data:image\/[a-z]+;base64,/, '');
+      const maskFilename = `scene-${sceneIdx}-mask-${effectId}.png`;
+      maskImagePath = path.join(dir, maskFilename);
+      await fsp.writeFile(maskImagePath, Buffer.from(raw, 'base64'));
+    }
+
+    const glowFilename = `scene-${sceneIdx}-glow-${effectId}.png`;
+    const outputPath = path.join(dir, glowFilename);
+    const result = await renderGlowPass({
+      imagePath: imgPath,
+      outputPath,
+      maskRect: body.maskRect || {},
+      maskImagePath: maskImagePath || undefined,
+      feather: Number(body.feather) || 24,
+      brightness: Number(body.brightness) ?? 0.35,
+      saturation: Number(body.saturation) ?? 1.25,
+      warmth: Number(body.warmth) ?? 0,
+      spill: Number(body.spill) ?? 0.3,
+    });
+    res.json({
+      effectId,
+      sceneIdx,
+      glowFilename,
+      glowUrl: `/api/workflows/${encodeURIComponent(w.id)}/glow/${encodeURIComponent(glowFilename)}`,
+      maskImagePath: maskImagePath ? path.basename(maskImagePath) : '',
+      maskMode: result.maskMode,
+      sourceDims: result.sourceDims,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Color-tint pass — same brush/mask UX as light effects, but the
+// masked region is hue-shifted (saturation boost optional) instead of
+// brightened. Output PNG follows the same RGBA alpha-masked convention
+// so compile can overlay it identically.
+app.post('/api/workflows/:id/effect/render-tint', async (req, res) => {
+  try {
+    const { renderTintPass } = await import('./src/light-effects.js');
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    const body = req.body || {};
+    const sceneIdx = Math.max(0, Math.min((w.storyScenes?.length || 1) - 1, Number(body.sceneIdx) || 0));
+    const dir = path.resolve('data/workflows', w.id);
+    const imgPath = path.join(dir, `scene-${sceneIdx}.png`);
+    if (!fs.existsSync(imgPath)) return res.status(404).json({ error: `scene-${sceneIdx}.png not on disk yet` });
+    const effectId = String(body.effectId || `tnt-${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '');
+    let maskImagePath = '';
+    if (body.maskPngBase64) {
+      const raw = String(body.maskPngBase64).replace(/^data:image\/[a-z]+;base64,/, '');
+      const maskFilename = `scene-${sceneIdx}-mask-${effectId}.png`;
+      maskImagePath = path.join(dir, maskFilename);
+      await fsp.writeFile(maskImagePath, Buffer.from(raw, 'base64'));
+    }
+    const tintFilename = `scene-${sceneIdx}-tint-${effectId}.png`;
+    const outputPath = path.join(dir, tintFilename);
+    await renderTintPass({
+      imagePath: imgPath,
+      outputPath,
+      maskRect: body.maskRect || {},
+      maskImagePath: maskImagePath || undefined,
+      feather: Number(body.feather) || 24,
+      hue: Number(body.hue) ?? 0,
+      satBoost: Number(body.satBoost) ?? 0.3,
+    });
+    res.json({
+      effectId,
+      sceneIdx,
+      tintImagePath: tintFilename,
+      tintUrl: `/api/workflows/${encodeURIComponent(w.id)}/glow/${encodeURIComponent(tintFilename)}`,
+      maskImagePath: maskImagePath ? path.basename(maskImagePath) : '',
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Selective desaturate — masked region keeps colour, everything outside
+// drains to greyscale at compile time. Same /glow route serves the PNG.
+app.post('/api/workflows/:id/effect/render-desaturate', async (req, res) => {
+  try {
+    const { renderDesaturatePass } = await import('./src/light-effects.js');
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    const body = req.body || {};
+    const sceneIdx = Math.max(0, Math.min((w.storyScenes?.length || 1) - 1, Number(body.sceneIdx) || 0));
+    const dir = path.resolve('data/workflows', w.id);
+    const imgPath = path.join(dir, `scene-${sceneIdx}.png`);
+    if (!fs.existsSync(imgPath)) return res.status(404).json({ error: `scene-${sceneIdx}.png not on disk yet` });
+    const effectId = String(body.effectId || `dsat-${Date.now().toString(36)}`).replace(/[^a-zA-Z0-9_-]/g, '');
+    let maskImagePath = '';
+    if (body.maskPngBase64) {
+      const raw = String(body.maskPngBase64).replace(/^data:image\/[a-z]+;base64,/, '');
+      const maskFilename = `scene-${sceneIdx}-mask-${effectId}.png`;
+      maskImagePath = path.join(dir, maskFilename);
+      await fsp.writeFile(maskImagePath, Buffer.from(raw, 'base64'));
+    }
+    const desatFilename = `scene-${sceneIdx}-desat-${effectId}.png`;
+    const outputPath = path.join(dir, desatFilename);
+    await renderDesaturatePass({
+      imagePath: imgPath,
+      outputPath,
+      maskRect: body.maskRect || {},
+      maskImagePath: maskImagePath || undefined,
+      feather: Number(body.feather) || 24,
+      amount: Number(body.amount) ?? 1.0,
+    });
+    res.json({
+      effectId,
+      sceneIdx,
+      desatImagePath: desatFilename,
+      desatUrl: `/api/workflows/${encodeURIComponent(w.id)}/glow/${encodeURIComponent(desatFilename)}`,
+      maskImagePath: maskImagePath ? path.basename(maskImagePath) : '',
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// AI-suggested visual effects. Reads scene narration + per-scene
+// durations, asks Gemini for a small batch of beat-keyed effects, and
+// returns them as a JSON array. The CLIENT then merges these into the
+// workflow's visualEffects via the normal PATCH route — so the same
+// schema validation/clamping applies as if the user added each one by
+// hand. We don't auto-persist here on purpose: the user can preview the
+// list, drop any they don't like, then Save.
+app.post('/api/workflows/:id/suggest-vfx', async (req, res) => {
+  try {
+    const { suggestVfxForWorkflow } = await import('./src/vfx-suggester.js');
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    const max = Math.max(1, Math.min(20, Number(req.body?.maxEffects) || 8));
+    const effects = await suggestVfxForWorkflow(w, { maxEffects: max });
+    res.json({ effects });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Clear the timeline. Wipes soundEffects, visualEffects, and the music
+// volume curve from the workflow. Does NOT touch the workflow stage,
+// scenes, or compiled video — re-compile is up to the user.
+app.post('/api/workflows/:id/reset-timeline', async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    await patchWorkflow(w.id, {
+      soundEffects: [],
+      visualEffects: [],
+      // Wipe BGM curve but keep the track path itself so the user
+      // doesn't lose their music selection — only the volume envelope.
+      backgroundMusic: w.backgroundMusic
+        ? { ...w.backgroundMusic, curve: [] }
+        : null,
+    });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ─── Atmospherics: shared video-loop library (rain, snow, fog, etc.) ───
+// Search Pexels videos for a given effect type (or arbitrary query),
+// import the chosen result into the local library, list / serve the
+// imported MP4 loops. Effect types tag each asset so the picker UI
+// can filter to relevant loops.
+app.get('/api/atmospherics', async (req, res) => {
+  try {
+    const { listAtmospherics } = await import('./src/atmospherics.js');
+    const list = await listAtmospherics(req.query.effectType || null);
+    res.json(list);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/atmospherics/search', async (req, res) => {
+  try {
+    const { searchAtmospherics } = await import('./src/atmospherics.js');
+    const q = String(req.query.q || '').trim();
+    if (!q) return res.json([]);
+    const results = await searchAtmospherics(q, req.query.effectType || null);
+    res.json(results);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/atmospherics/import', async (req, res) => {
+  try {
+    const { importFromPexels } = await import('./src/atmospherics.js');
+    const body = req.body || {};
+    if (!body.pexelsId || !body.downloadUrl) {
+      return res.status(400).json({ error: 'pexelsId + downloadUrl required' });
+    }
+    const record = await importFromPexels(body);
+    res.json(record);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/atmospherics/:id', async (req, res) => {
+  try {
+    const { deleteAtmospheric } = await import('./src/atmospherics.js');
+    await deleteAtmospheric(req.params.id);
+    res.status(204).end();
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Serve atmospheric mp4s directly so the modal preview + compile inputs
+// can reference them via stable URLs.
+app.get('/atmospherics/:filename', async (req, res) => {
+  const { atmosphericFilePath } = await import('./src/atmospherics.js');
+  const p = atmosphericFilePath(req.params.filename);
+  if (!p || !fs.existsSync(p)) return res.status(404).end();
+  res.sendFile(p);
+});
+
+// Serve generated glow PNGs (kept under each workflow's dir alongside its
+// other scene assets). Mirrors how /clips, /thumbs and /sfx are served.
+app.get('/api/workflows/:id/glow/:filename', (req, res) => {
+  const p = path.resolve('data/workflows', req.params.id, req.params.filename);
+  if (!p.startsWith(path.resolve('data/workflows')) || !fs.existsSync(p)) return res.status(404).end();
+  res.sendFile(p);
+});
+
+// Interactive compile timeline — a self-contained editor page. Renders
+// LIVE from current workflow state (not a cached file), so what you see
+// here matches what would compile right now. Edits go through the
+// existing PATCH /api/workflows/:id and POST /apply-sfx endpoints.
+app.get('/api/workflows/:id/timeline', async (req, res) => {
+  try {
+    const { buildLiveTimelineLog, renderTimelineHtml } = await import('./src/timeline.js');
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).send('workflow not found');
+    const workflowDir = path.resolve('data/workflows', w.id);
+    const log = await buildLiveTimelineLog(w, { workflowDir });
+    res.type('html').send(renderTimelineHtml(log));
+  } catch (err) {
+    res.status(500).send(`timeline render failed: ${err.message}`);
+  }
+});
+
 app.get('/api/sfx', async (_req, res) => {
   res.json(await listSfx());
 });
@@ -680,7 +966,11 @@ app.get('/api/sfx/search', async (req, res) => {
   try {
     const q = String(req.query.q || '').trim();
     if (!q) return res.json([]);
-    const results = await searchFreesound(q);
+    // Client passes maxDur (seconds). 0 / missing = no cap. We clamp the
+    // ceiling to a sane upper bound so a typo can't trigger an unbounded
+    // Freesound query.
+    const maxDurationSec = Math.max(0, Math.min(600, Number(req.query.maxDur) || 30));
+    const results = await searchFreesound(q, { maxDurationSec });
     res.json(results);
   } catch (err) {
     res.status(400).json({ error: err.message });

@@ -12,6 +12,7 @@ export const STAGES = [
   { key: 'narration', label: 'Narration', emoji: '🎙' },
   { key: 'compile', label: 'Compile', emoji: '🎬' },
   { key: 'music', label: 'Music', emoji: '🎵' },
+  { key: 'polishing', label: 'Polishing', emoji: '🎚' },
   { key: 'upload', label: 'Upload', emoji: '📺' },
 ];
 
@@ -70,9 +71,23 @@ export function isMusicDone(w) {
   return t(w.compiledAt) >= t(w.bgmUpdatedAt);
 }
 
+/**
+ * Polishing is the timeline-editor stage: drag SFX, edit music curve,
+ * fine-tune volumes against the playing video. Always "done" once the
+ * compile has run — there's no required deliverable (SFX + curve are
+ * optional). It exists in the sequence to surface the editor at a
+ * predictable spot, not because the user must perform any specific
+ * action there. Reachability is gated on compile so the video element
+ * has something to load.
+ */
+export function isPolishingDone(w) {
+  return isCompileDone(w);
+}
+
 /** Returns the highest stage key the workflow has completed (or null). */
 export function highestCompletedStage(w) {
   if (isUploadDone(w)) return 'upload';
+  if (isPolishingDone(w) && isMusicDone(w)) return 'polishing';
   if (isMusicDone(w)) return 'music';
   if (isCompileDone(w)) return 'compile';
   if (isNarrationDone(w)) return 'narration';
@@ -90,8 +105,10 @@ export function nextStage(w) {
   if (!isNarrationDone(w)) return 'narration';
   if (!isCompileDone(w)) return 'compile';
   if (!isMusicDone(w)) return 'music';
-  if (!isUploadDone(w)) return 'upload';
-  return 'upload'; // everything done — stay on upload
+  // Polishing is optional but worth flagging once music is done so the
+  // user has a chance to add SFX / tweak curves before upload.
+  if (!isUploadDone(w)) return 'polishing';
+  return 'upload';
 }
 
 /** Returns true if a stage is reachable (its prereq is complete). */
@@ -109,6 +126,8 @@ export function isStageReachable(w, stage) {
     case 'compile':
       return isNarrationDone(w);
     case 'music':
+      return isCompileDone(w);
+    case 'polishing':
       return isCompileDone(w);
     case 'upload':
       return isCompileDone(w);
@@ -163,6 +182,8 @@ export function isStageDone(w, stage) {
       return isCompileDone(w);
     case 'music':
       return isMusicDone(w);
+    case 'polishing':
+      return isPolishingDone(w);
     case 'upload':
       return isUploadDone(w);
     default:

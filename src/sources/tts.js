@@ -354,6 +354,8 @@ async function speakWithElevenLabs(text, outMp3Path, opts = {}) {
   // the documentary-tier voice locked in for every long-form scene even
   // when the user A/B tests other voices on Shorts.
   const isLong = opts.videoMode === 'long';
+  const contentTone = opts.contentTone || (isLong ? 'sleep' : 'short');
+  const isSleepLong = isLong && contentTone === 'sleep';
   const longFormVoice =
     process.env.ELEVENLABS_LONG_VOICE_ID || 'UmQN7jS1Ee8B1czsUtQh';
   const voiceId =
@@ -367,14 +369,18 @@ async function speakWithElevenLabs(text, outMp3Path, opts = {}) {
   // wider [0.55, 1.75] range into something the API will actually honour.
   const speed = Math.max(0.7, Math.min(1.2, Number(opts.speed) || 1.0));
 
-  // Long-form intentionally skips per-mood overrides: the voice should
-  // stay calm + uniform across all 10 scenes (sleep-tier contract), AND
-  // matching the playground's minimal `{ speed }` payload means the
-  // voice's stored stability / style / similarity_boost apply naturally
-  // — which is what makes the speed param render audibly. Custom mood
-  // overrides on Turbo v2.5 tend to flatten out the speed change.
-  // Shorts keep per-mood inflection because they're 60s punch pieces.
-  const finalVoiceSettings = isLong
+  // Voice-settings strategy:
+  //   • sleep-tier long-form → minimal { speed } only. The voice's stored
+  //     stability/style/similarity_boost apply naturally and the speed
+  //     param actually renders. Per-mood overrides flatten the speed
+  //     change on Turbo v2.5 (verified empirically), and the sleep
+  //     contract wants uniform calm across all 10 scenes anyway.
+  //   • active-tier long-form → per-mood overrides ON. Thriller content
+  //     benefits from dramatic inflection between scenes (tension vs
+  //     payoff vs reveal), same as Shorts.
+  //   • Shorts → per-mood overrides ON (60s punch pieces, every beat
+  //     needs character).
+  const finalVoiceSettings = isSleepLong
     ? { speed }
     : {
         ...(ELEVENLABS_MOOD_SETTINGS[mood] || ELEVENLABS_MOOD_SETTINGS.neutral),
