@@ -378,10 +378,24 @@ export async function renderDesaturatePass({
  *   fluorescent-stutter — stuttery on-off (faulty fluorescent)
  *   lightning           — sparse hard flashes
  */
-export function patternExpression(pattern, start, intensity = 1.0) {
+export function patternExpression(pattern, start, intensity = 1.0, speed = 1.0) {
   const I = Number(intensity).toFixed(3);
-  // T_rel = current frame time relative to the effect's start.
-  const T = `(T-${start.toFixed(3)})`;
+  // T_rel = current frame time relative to the effect's start, scaled by
+  // speed. speed > 1 compresses time (effect plays faster — lightning
+  // strikes more often, breathe pulses faster). speed < 1 elongates time.
+  const S = Math.max(0.05, Number(speed) || 1).toFixed(3);
+  const T = `((T-${start.toFixed(3)})*${S})`;
+  const expr = patternRawExpression(pattern, T, I);
+  // Clamp to [0,1] to match the live preview's behaviour. Without this,
+  // overshoot patterns (lightning's STRIKE+HALO sum, or any pattern at
+  // max intensity 1.5) push the geq alpha expression past 255 and ffmpeg
+  // saturates the soft edges of the glow PNG. That makes the burned-in
+  // compile look noticeably harder and more intense than the preview,
+  // because the soft falloff on the glow PNG gets clipped to flat-on.
+  return `min(1\\,max(0\\,${expr}))`;
+}
+
+function patternRawExpression(pattern, T, I) {
   switch (pattern) {
     case 'steady':
       return `${I}`;
@@ -396,9 +410,38 @@ export function patternExpression(pattern, start, intensity = 1.0) {
     case 'fluorescent-stutter':
       // Burst-and-pause: mostly on with brief drops every ~0.3s.
       return `${I}*if(lt(mod(${T},0.32),0.06),0.10,0.92)`;
-    case 'lightning':
-      // Sparse spikes: only "on" at three windows during the effect.
-      return `${I}*if(lt(mod(${T},0.7),0.04)+lt(mod(${T}+0.31,0.7),0.05),1.0,0.0)`;
+    case 'lightning': {
+      // Sparse irregular strikes with quick fade-out.
+      //
+      // Each component is product of two sinusoids at incommensurate
+      // frequencies (golden ratio, e, π/10, √2, etc.). Periods never
+      // realign in any normal clip length, so strike times don't repeat.
+      //
+      // Per component:
+      //   STRIKE = gt(X, 0.97) — razor-sharp hard tip, on for ~5-15 ms
+      //   HALO   = max(0, X-0.86)/0.14)^3 * 0.45 — softer trailing fall.
+      //
+      // Combined shape: brief instant onset to full brightness, then a
+      // ~100-200 ms exponential-looking decay as the sinusoid product
+      // falls back below the halo threshold. Because the halo cubes
+      // (X-0.86)/0.14, the tail is sharp at peak and flat at the bottom
+      // — the visual signature of real cloud illumination decay.
+      //
+      // Long gaps between strikes are emergent: with thresholds at
+      // 0.86/0.97, only ~2-4% of frames have any brightness at all,
+      // and the activity is clustered in irregular bursts.
+      const halo = (x) =>
+        `pow(max(0,(${x})-0.86)/0.14,3)*0.45`;
+      const strike = (x) => `gt(${x},0.97)`;
+      const x1 = `(sin(${T}*1.618+1.3)*sin(${T}*0.7+2.1))`;
+      const x2 = `(sin(${T}*2.718+1.7)*cos(${T}*0.43+0.9))`;
+      const x3 = `(sin(${T}*0.314+0.5)*sin(${T}*1.13+3.7))`;
+      return `${I}*(`+
+        `(${strike(x1)}+${halo(x1)})`+
+        `+0.85*(${strike(x2)}+${halo(x2)})`+
+        `+0.7*(${strike(x3)}+${halo(x3)})`+
+        `)`;
+    }
     default:
       return `${I}`;
   }

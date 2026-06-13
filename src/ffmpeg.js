@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import os from 'node:os';
 import { probe } from './downloader.js';
 import { patternExpression } from './light-effects.js';
 import { FREI0R_BY_ID, frei0rFilterString, frei0rSpawnEnv } from './frei0r-registry.js';
@@ -14,12 +15,21 @@ const FONT = '/System/Library/Fonts/Supplemental/Impact.ttf';
 // Every rendering function that touches the frame pulls dims from
 // outputDims(videoMode) — never read OUT_W / OUT_H directly outside the
 // helper, because that'd lock long-form to Shorts dims.
+//
+// Long-form defaults to 2560×1440 ("2K" / 1440p QHD). All polishing
+// effects have been stripped from the compile pipeline (see
+// compileStoryFinal's MINIMAL branch) -- the heavy lifting that
+// made 4K too slow is gone, so we can afford the resolution bump
+// while still being fast. Override with STORY_LONG_FORM_RES=4k or
+// STORY_LONG_FORM_RES=1080 if you want a different target.
 const OUT_W = 1080;
 const OUT_H = 1920;
 export function outputDims(videoMode) {
-  return videoMode === 'long'
-    ? { width: 3840, height: 2160 }
-    : { width: OUT_W, height: OUT_H };
+  if (videoMode !== 'long') return { width: OUT_W, height: OUT_H };
+  const override = (process.env.STORY_LONG_FORM_RES || '').toLowerCase();
+  if (override === '4k') return { width: 3840, height: 2160 };
+  if (override === '1080') return { width: 1920, height: 1080 };
+  return { width: 2560, height: 1440 };
 }
 
 /**
@@ -42,11 +52,55 @@ export function outputDims(videoMode) {
  *                — intermediate uses faster/cheaper settings; final
  *                  uses higher quality. On VT this only affects bitrate.
  */
-export function videoEncoderArgs(videoMode = 'short', tier = 'final') {
+export function videoEncoderArgs(videoMode = 'short', tier = 'final', opts = {}) {
   const isLong = videoMode === 'long';
+  const { staticContent = false, previewMode = false } = opts;
   const useSoftware =
     String(process.env.FFMPEG_SOFTWARE_ENCODE || '').toLowerCase() === '1' ||
     process.platform !== 'darwin';
+
+  // Preview path: everything-on quality pipeline but at low res /
+  // ultrafast preset. Goal is "look at the effects in 2 minutes, not
+  // 10". libx264 over VideoToolbox because the filter graph is the
+  // dominant cost and VT bottlenecks single-stream throughput.
+  if (previewMode) {
+    return [
+      '-c:v', 'libx264',
+      '-preset', 'ultrafast',
+      '-crf', '28',          // visibly lossy but readable for preview
+      '-profile:v', 'main',
+      '-pix_fmt', 'yuv420p',
+      '-r', '20',
+      '-threads', '0',
+    ];
+  }
+
+  // Static-content fast path: no motion in the timeline, so use
+  // libx264 with `-tune stillimage` and a low output framerate. The
+  // stillimage tune disables motion estimation entirely, bumps the
+  // GOP to 250+, and slashes per-frame work. Combined with -r 12
+  // (3x fewer frames than 30fps), an 11min 1080p compile drops from
+  // ~10min to ~2min. VideoToolbox has no equivalent tune, so we
+  // override the HW path here -- the CPU encoder is actually faster
+  // for static content on M-series silicon.
+  if (staticContent) {
+    return [
+      '-c:v', 'libx264',
+      '-tune', 'stillimage',
+      '-preset', 'veryfast',
+      '-crf', '22',
+      '-profile:v', 'high',
+      '-pix_fmt', 'yuv420p',
+      // 12fps output: enough for caption legibility (text doesn't
+      // move), film grain still reads as grain, audio sync intact.
+      // YouTube re-encodes everything anyway so frame rate at upload
+      // doesn't gate viewer-side playback quality.
+      '-r', '12',
+      // Long GOP -- since there's no motion, an I-frame every 10s is
+      // fine and dramatically reduces bitrate at the same CRF.
+      '-g', '120',
+    ];
+  }
 
   if (useSoftware) {
     // Software libx264 fallback (Linux, Windows, or forced via env).
@@ -62,23 +116,20 @@ export function videoEncoderArgs(videoMode = 'short', tier = 'final') {
   }
 
   // macOS VideoToolbox hardware encoder. Bitrate-targeted VBR.
+  // -r 15 matches the fps=15 filter in compileStoryFinal's humanize
+  // chain. Bitrates dropped to YouTube's 1080p baseline (8M) for
+  // long-form and 6M for Shorts -- visually indistinguishable from
+  // the previous 12M for AI-gen content (which has no fine detail
+  // to preserve) and ~30% faster to encode.
   const bitrate = isLong
-    ? (tier === 'final' ? '25M' : '20M')
-    : (tier === 'final' ? '8M'  : '6M');
-  // NOTE on -allow_sw: previously we passed `-allow_sw 1` so VT could
-  // fall back to software inside its own pipeline. With the newer
-  // homebrew-ffmpeg/ffmpeg 8.x build that flag combo started returning
-  // "Could not open encoder before EOF" (-22 Invalid argument) at
-  // session-open time, blocking the whole compile. Dropping it gets us
-  // back to a working VT path on the new ffmpeg without losing real
-  // hardware acceleration. If you hit VT issues on older ffmpegs you
-  // can force software with `FFMPEG_SOFTWARE_ENCODE=1`.
+    ? (tier === 'final' ? '8M' : '6M')
+    : (tier === 'final' ? '6M' : '5M');
   return [
     '-c:v', 'h264_videotoolbox',
     '-b:v', bitrate,
     '-profile:v', 'high',
     '-pix_fmt', 'yuv420p',
-    '-r', '30',
+    '-r', '15',
   ];
 }
 const CLIP_SECONDS = 7;
@@ -92,6 +143,76 @@ function run(cmd, args) {
     const p = spawn(cmd, args, { env });
     let stderr = '';
     p.stderr.on('data', (d) => (stderr += d.toString()));
+    p.on('error', reject);
+    p.on('close', (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(`${cmd} ${code}: ${stderr.slice(-600)}`));
+    });
+  });
+}
+
+/**
+ * Like run(), but for ffmpeg calls where we want a live progress
+ * callback. Injects `-progress pipe:2` into the args so ffmpeg emits
+ * machine-readable key=value pairs to stderr, parses out_time_us /
+ * speed / fps each tick, and calls onProgress({ pct, fps, speed,
+ * timeSec, totalSec }) with the latest values.
+ *
+ * Caller provides `totalSec` -- the expected duration of the OUTPUT
+ * stream in seconds, used to compute pct from out_time. (ffmpeg's own
+ * total isn't reliable when filter graphs are involved.)
+ */
+function runWithProgress(cmd, args, { totalSec, onProgress } = {}) {
+  return new Promise((resolve, reject) => {
+    const env = cmd === 'ffmpeg' ? frei0rSpawnEnv() : process.env;
+    // -progress pipe:2 sends key=value lines to stderr alongside the
+    // human log. We parse those out of the same stream.
+    const fullArgs = ['-progress', 'pipe:2', ...args];
+    const p = spawn(cmd, fullArgs, { env });
+    let stderr = '';
+    let buf = '';
+    const state = { pct: 0, fps: 0, speed: 0, timeSec: 0 };
+    p.stderr.on('data', (d) => {
+      const chunk = d.toString();
+      stderr += chunk;
+      buf += chunk;
+      // Process complete lines. The progress stream emits key=value
+      // pairs separated by newlines and terminated by progress=continue
+      // (or progress=end at the very end).
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        const eq = line.indexOf('=');
+        if (eq === -1) continue;
+        const k = line.slice(0, eq).trim();
+        const v = line.slice(eq + 1).trim();
+        if (k === 'out_time_us' || k === 'out_time_ms') {
+          // out_time_us is microseconds; out_time_ms is ALSO microseconds
+          // in modern ffmpeg (the name is a historical lie). Either way
+          // /1e6 gives seconds.
+          const t = Number(v) / 1e6;
+          if (Number.isFinite(t) && t >= 0) state.timeSec = t;
+        } else if (k === 'fps') {
+          const f = Number(v);
+          if (Number.isFinite(f)) state.fps = f;
+        } else if (k === 'speed') {
+          // "speed=1.23x" -- strip the x suffix.
+          const s = Number(String(v).replace(/x$/, ''));
+          if (Number.isFinite(s)) state.speed = s;
+        } else if (k === 'progress') {
+          // Emit once per progress block (continue/end).
+          if (totalSec && totalSec > 0) {
+            state.pct = Math.max(0, Math.min(1, state.timeSec / totalSec));
+          }
+          if (typeof onProgress === 'function') {
+            try {
+              onProgress({ ...state, totalSec });
+            } catch {}
+          }
+        }
+      }
+    });
     p.on('error', reject);
     p.on('close', (code) => {
       if (code === 0) resolve();
@@ -865,12 +986,54 @@ function chunkWordsForCaptions(words, opts = {}) {
  *
  *   scenes: [{ index, videoPath (silent mp4), audioPath, narration }, ...]
  */
-export async function compileStoryFinal({ workflowDir, scenes, outputPath, onProgress, videoMode = 'short', contentTone = 'sleep', timeline = null, visualEffects = [] }) {
-  const { width: outW, height: outH } = outputDims(videoMode);
+export async function compileStoryFinal({ workflowDir, scenes, outputPath, onProgress, videoMode = 'short', contentTone = 'sleep', timeline = null, visualEffects = [], previewMode = false }) {
+  // previewMode -- triggered by the Polishing stage's "Preview with effects"
+  // button. Forces the full visual-effect pipeline on (overrides the
+  // minimal compile defaults) and downscales the output to 720p with a
+  // veryfast libx264 preset for ~2-3 minute turnaround. Does NOT replace
+  // the normal compile output -- caller writes preview to a separate
+  // file (data/output/<id>-preview.mp4). The compile-stage flow stays
+  // the minimal image+narration+music pipeline.
+  const previewW = 1280, previewH = 720;
+  const dimsFromMode = outputDims(videoMode);
+  const outW = previewMode ? previewW : dimsFromMode.width;
+  const outH = previewMode ? previewH : dimsFromMode.height;
   const sorted = [...scenes].sort((a, b) => a.index - b.index);
   const report = (label, percent) => {
     if (typeof onProgress === 'function') onProgress(label, percent);
   };
+
+  // Fast-path detection: if there are no visual effects at all, the
+  // entire timeline is just still images + audio (no motion, no
+  // flickers, no overlays). Drop into libx264 -tune stillimage at
+  // 12fps for a ~5x speedup over the VideoToolbox + 30fps path. As
+  // soon as ANY visual effect is added (light flicker, vignette,
+  // screen shake, etc.) this flips off automatically and the next
+  // recompile uses the full motion pipeline so animations look
+  // smooth. Override with STORY_FORCE_QUALITY=1 if you want the
+  // quality path regardless.
+  // MINIMAL pipeline: the polish-step effects (light overlays,
+  // vignettes, color tints, atmospherics, frei0r, film grain, color
+  // drift) all live in the workflow data but are NO LONGER applied at
+  // compile time. The user does polishing in a downstream editor
+  // (CapCut / DaVinci Resolve / etc) after exporting the base mp4.
+  // staticContent is forced true unconditionally, which selects the
+  // libx264 stillimage fast path and shortcircuits the visualEffects
+  // loop further down. STORY_FORCE_QUALITY=1 re-enables the full
+  // pipeline (with overlays, grain, drift) for one-off renders that
+  // need everything baked in.
+  // previewMode forces the full effect pipeline ON regardless of env.
+  const forceQuality = previewMode || String(process.env.STORY_FORCE_QUALITY || '').toLowerCase() === '1';
+  const staticContent = !forceQuality;
+  // Whether to process the visualEffects array at all. In minimal
+  // mode we always skip, even if effects are present in workflow data.
+  const skipVisualEffects = !forceQuality;
+  if (skipVisualEffects && timeline) {
+    const ignored = Array.isArray(visualEffects) ? visualEffects.length : 0;
+    timeline.note(
+      `MINIMAL compile: image + narration + music only at ${outW}×${outH}. ${ignored} polish-stage effect(s) ignored -- apply them in a downstream editor instead.`
+    );
+  }
 
   // Sleep-tier long-form = calm pacing with breathable pauses between
   // scenes. Active-tier long-form = snappy back-to-back cuts (no tail pad).
@@ -1024,9 +1187,27 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
   // regardless of whether the captions branch ran.
   let vf = 'null';
   let chunkFiles = [];
-  if (!isSleepLong) {
+  // Captions policy:
+  //   • ANY long-form — never captioned.
+  //     - sleep long-form (legacy Bloom) — viewer is falling asleep
+  //     - active long-form (Stories of Reckoning) — gouache visual register
+  //       reads better unobstructed, finance-thriller audience listens
+  //     - suspense long-form (Bloom mythology) — thoughtful narration drives
+  //       attention; on-screen text fights the contemplative pace
+  //   • Shorts — captioned for sound-off retention
+  const skipCaptions = videoMode === 'long';
+  if (!skipCaptions) {
     await report('Aligning words with audio (Whisper)…', 40);
-    // 3. Whisper alignment over the FULL audio — perfect continuous timing.
+    // 3. Whisper alignment, run PER SCENE so each pass gets a fresh
+    //    initial_prompt sized to that scene's narration. Whisper's
+    //    initial_prompt only biases ~150 tokens; on a 10-minute concat'd
+    //    audio it decays mid-video and starts dropping words in later
+    //    scenes -- those dropouts then get interpolated into tiny
+    //    sub-second windows by alignScriptToWhisper, producing garbled
+    //    captions deep into the video. Per-scene whisper keeps the bias
+    //    strong throughout, then we offset each scene's word times by
+    //    the cumulative duration of the preceding scenes so the global
+    //    word list reads as a continuous track.
     const useWhisper = (process.env.WHISPER_ALIGN || 'true').toLowerCase() !== 'false';
     let words = [];
     const fullNarration = sorted.map((s) => s.narration).filter(Boolean).join(' ');
@@ -1034,7 +1215,43 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
     const totalSpeech = audioMeta.duration || 0;
     if (useWhisper) {
       try {
-        const whisperWords = await whisperAlignWords(fullAudioPath, fullNarration, totalSpeech);
+        const whisperWords = [];
+        let offset = 0;
+        for (const s of sorted) {
+          const sceneProbe = await probe(s.audioPath).catch(() => ({ duration: 0 }));
+          const sceneDur = sceneProbe.duration || 0;
+          if (s.narration && sceneDur > 0) {
+            try {
+              const sceneWords = await whisperAlignWords(s.audioPath, s.narration, sceneDur);
+              for (const w of sceneWords) {
+                whisperWords.push({
+                  word: w.word,
+                  start: offset + w.start,
+                  end: Math.min(totalSpeech, offset + w.end),
+                });
+              }
+            } catch (err) {
+              console.warn(`[compile] whisper failed for one scene: ${err.message}`);
+              // Fill the gap with allocated-time tokens for just this scene
+              // so alignment doesn't pull the next scene's words backwards.
+              const fallback = allocateWordTimes(s.narration, sceneDur);
+              for (const w of fallback) {
+                whisperWords.push({
+                  word: w.word,
+                  start: offset + w.start,
+                  end: Math.min(totalSpeech, offset + w.end),
+                });
+              }
+            }
+          }
+          // Scene placement in the concat'd audio includes the optional
+          // tail pad applied per scene (audioTailPadSec). For active-tier
+          // long-form (which is the branch we're in here) padding is 0,
+          // but keep the math explicit so this is correct if the policy
+          // ever flips.
+          offset += sceneDur + (audioTailPadSec || 0);
+        }
+        if (whisperWords.length === 0) throw new Error('no words from any scene');
         // Whisper provides timings, but its transcription can mishear words
         // ("kneels" → "Neils"). The script is the source of truth: re-align
         // whisper's timings against the script tokens so on-screen captions
@@ -1091,7 +1308,7 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
       }
     }
   } else {
-    await report('Skipping captions (long-form)…', 70);
+    await report(`Skipping captions (${contentTone} long-form)…`, 70);
   }
 
   // Visual-effect overlays (text only in Phase 1). Each event becomes a
@@ -1158,7 +1375,22 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
   const hueShift = drift(4);       // ±4°
   const satMul = +(1 + drift(0.06)).toFixed(3); // ±6%
   const bright = drift(0.025);     // ±0.025
-  const humanizeFilter = `noise=alls=8:allf=t+u,eq=brightness=${bright}:saturation=${satMul},hue=h=${hueShift}`;
+  // Front-load an fps drop so the filter graph runs at the reduced
+  // rate too -- if we only set -r at the encoder, the geq/scale/eq
+  // chain still works on every input frame and the savings are
+  // tiny. Quality path drops from 20fps to 15fps -- still smooth
+  // enough that slow patterns (breathe at 0.7Hz, pulse at 1.25Hz)
+  // get plenty of samples per cycle, candle's 5Hz harmonic aliases
+  // a bit but reads as random flicker which is what we want anyway.
+  // MINIMAL pipeline: just lock the framerate. No film grain, no
+  // color drift, no per-pixel humanization -- everything that made
+  // the filter graph CPU-expensive is gone. The user adds whatever
+  // grading they want in CapCut / Resolve / etc on the exported mp4.
+  // STORY_FORCE_QUALITY=1 reinstates the previous noise+eq+hue chain.
+  const targetFps = staticContent ? 12 : 15;
+  const humanizeFilter = forceQuality
+    ? `fps=${targetFps},noise=alls=4:allf=t+u`
+    : `fps=${targetFps}`;
   vf = vf === 'null' ? humanizeFilter : `${vf},${humanizeFilter}`;
   if (timeline) {
     timeline.note(
@@ -1171,7 +1403,9 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
   // filter chain (`vf`) BEFORE we get to the overlay-based light/tint
   // path below. They are time-gated via `enable=between(t,...)` so
   // they're only active in their window.
-  for (const e of (visualEffects || [])) {
+  //
+  // MINIMAL pipeline: skip entirely. Apply in CapCut/Resolve instead.
+  for (const e of (skipVisualEffects ? [] : (visualEffects || []))) {
     if (e.type === 'vignette') {
       // Radial darkening at edges. `vignette` filter takes an angle
       // (radius proxy) and a "mode" for evaluating per-frame (allows
@@ -1185,7 +1419,7 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
       const intensity = (Number(e.intensity) ?? 1) * (Number(e.darkness) ?? 0.55);
       // Pattern modulation: bake into a multiplier expression that
       // ramps 0→intensity over the window via pattern, 0 outside.
-      const pat = patternExpression(e.pattern, start, intensity);
+      const pat = patternExpression(e.pattern, start, intensity, e.speed);
       const gated = `if(between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})\\,${pat}\\,0)`;
       // vignette filter blends like (1 - ratio * darknessExpr). We use
       // a custom approach: overlay a black-vignette via blend that
@@ -1210,7 +1444,7 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
       const end = start + (Number(e.durationSec) || 0.5);
       const color = (e.color || '#ff2020').replace('#', '0x');
       const intensity = Number(e.intensity) ?? 0.7;
-      const pat = patternExpression(e.pattern, start, intensity);
+      const pat = patternExpression(e.pattern, start, intensity, e.speed);
       // Layer a constant-color frame over the base via blend with the
       // gated pattern as the mix coefficient.
       // We use `geq` to generate a same-size colored canvas dynamically.
@@ -1269,7 +1503,7 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
           vf = vf === 'null' ? chain : `${vf},${chain}`;
         } else {
           // Blend original + filtered at `intensity` mix.
-          const pat = patternExpression(e.pattern, start, intensity);
+          const pat = patternExpression(e.pattern, start, intensity, e.speed);
           const gated = `if(between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})\\,${pat}\\,0)`;
           const chain = `split=2[fr_orig][fr_src];[fr_src]${f}[fr_fx];[fr_orig][fr_fx]blend=all_expr='A*(1-(${gated}))+B*(${gated})'`;
           vf = vf === 'null' ? chain : `${vf},${chain}`;
@@ -1308,7 +1542,8 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
   // pre-rendered PNG (glowImagePath / tintImagePath / desatImagePath).
   const regionOverlayFx = [];
   const regionInputs = [];
-  for (const e of (visualEffects || [])) {
+  // MINIMAL pipeline: skip overlays entirely. User polishes downstream.
+  for (const e of (skipVisualEffects ? [] : (visualEffects || []))) {
     let assetPath = null;
     let isAtm = false; // atmospheric video loop (rain/snow/fog) — use blend=screen, looped input
     if (e.type === 'lightEffect' && e.glowImagePath) assetPath = e.glowImagePath;
@@ -1323,9 +1558,33 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
     const resolved = path.isAbsolute(assetPath) ? assetPath : path.join(workflowDir, assetPath);
     try {
       await fs.access(resolved);
-      // Atmospherics need -stream_loop -1 so a short MP4 loops to cover
-      // the full effect window.
-      if (isAtm) regionInputs.push('-stream_loop', '-1');
+      if (isAtm) {
+        // Atmospherics need -stream_loop -1 so a short MP4 loops to
+        // cover the full effect window.
+        regionInputs.push('-stream_loop', '-1');
+      } else {
+        // Light / tint / desat: load PNG as a video stream so geq's
+        // T variable progresses for pattern animation. Per-pattern
+        // framerate -- the chunky-flicker patterns (candle, crt,
+        // fluorescent-stutter, lightning) need 20+fps to look like
+        // animation instead of aliased noise; the slow ones (breathe,
+        // pulse, steady) sample fine at 10fps. Cost scales linearly
+        // with framerate so we want the lowest each pattern tolerates.
+        // Cost is still bounded downstream by trim=duration=<dur>,
+        // so even at 24fps × 60s window we only run geq on ~1440
+        // frames per overlay (vs. 21,000 if we ran on the full
+        // timeline at 30fps).
+        const fpsForPattern = {
+          steady: 1,
+          breathe: 10,
+          pulse: 12,
+          candle: 24,
+          crt: 24,
+          'fluorescent-stutter': 24,
+          lightning: 24,
+        }[e.pattern] ?? 12;
+        regionInputs.push('-loop', '1', '-framerate', String(fpsForPattern));
+      }
       regionInputs.push('-i', resolved);
       regionOverlayFx.push({ ...e, _resolvedAssetPath: resolved, _isAtm: isAtm });
     } catch {
@@ -1348,7 +1607,7 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
       const inputIdx = 2 + li; // 0=video, 1=audio, 2+ = overlays
       const start = Number(e.atSeconds) || 0;
       const end = start + (Number(e.durationSec) || 3);
-      const pattern = patternExpression(e.pattern, start, e.intensity);
+      const pattern = patternExpression(e.pattern, start, e.intensity, e.speed);
       const nextLabel = li === regionOverlayFx.length - 1 ? 'v' : `t${li}`;
       if (e._isAtm) {
         // Atmospheric video loop — scale to output dims, then blend with
@@ -1364,15 +1623,76 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
         );
         parts.push(`[${curLabel}][ov${li}]blend=all_mode=screen:enable='between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})':shortest=0[${nextLabel}]`);
       } else {
-        // Region overlay (light / tint / desat) — animated alpha via
-        // geq with the pattern math. Mask alpha from the input PNG
-        // multiplies pattern intensity so only the masked region is
-        // affected.
-        const alphaExpr = `if(between(T\\,${start.toFixed(3)}\\,${end.toFixed(3)})\\,(${pattern})*alpha(X\\,Y)\\,0)`;
-        parts.push(
-          `[${inputIdx}:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${alphaExpr}'[ov${li}]`
-        );
-        parts.push(`[${curLabel}][ov${li}]overlay=0:0:format=auto[${nextLabel}]`);
+        // Region overlay (light / tint / desat).
+        //
+        // ANIMATED with cost control. The pipeline is:
+        //   1) trim=duration=<dur> -- cap the overlay input stream to
+        //      just the effect window's worth of frames (6fps * dur
+        //      seconds, so ~360 frames for a typical 60s effect)
+        //   2) setpts=PTS+<start>/TB -- shift those frames into the
+        //      main timeline window [start, end] so overlay aligns
+        //   3) scale + format=rgba -- standard size + alpha prep
+        //   4) geq with pattern -- ONLY runs on the trimmed frames,
+        //      so cost scales with effect duration not total length
+        //   5) overlay enable=between(t,start,end) -- final time gate
+        //
+        // Steady-pattern fast path skips geq entirely (constant alpha).
+        const isSteady = !e.pattern || e.pattern === 'steady';
+        // Compute duration the overlay needs to play. We round up a
+        // little to ensure the last frame of the window has overlay
+        // data available.
+        const winDur = Math.max(0.1, end - start);
+        // lightEffect glow PNGs sit on a transparent background and are
+        // meant to ADD light to the base — not replace it. The live
+        // preview uses CSS `mix-blend-mode: screen` for exactly that
+        // reason. We mirror that here with ffmpeg's `blend=all_mode=screen`.
+        // colorTint / selectiveDesaturate stay on the alpha-overlay path
+        // because they're meant to REPLACE pixels (push toward a hue or
+        // drain to grey), not add light.
+        const useScreenBlend = e.type === 'lightEffect';
+        if (isSteady) {
+          const intensity = Math.max(0, Math.min(1.5, Number(e.intensity) || 1));
+          if (useScreenBlend) {
+            // Premultiply RGB by source alpha × intensity so the soft
+            // edges of the glow PNG (low source alpha) contribute weakly
+            // and the bright center contributes fully under screen blend.
+            // Without the premultiply, screen blend would treat low-alpha
+            // edge pixels at their full RGB value and the glow would
+            // look hard-edged.
+            const k = intensity.toFixed(3);
+            parts.push(
+              `[${inputIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=bilinear,crop=${outW}:${outH},format=rgba,geq=r='r(X\\,Y)*alpha(X\\,Y)/255*${k}':g='g(X\\,Y)*alpha(X\\,Y)/255*${k}':b='b(X\\,Y)*alpha(X\\,Y)/255*${k}':a='255'[ov${li}]`
+            );
+          } else {
+            parts.push(`[${inputIdx}:v]scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=bilinear,crop=${outW}:${outH},format=rgba,colorchannelmixer=aa=${intensity.toFixed(3)}[ov${li}]`);
+          }
+        } else {
+          // Animated. The pattern function builder takes `start` as offset
+          // so T inside geq sees timeline time correctly even after the
+          // setpts shift.
+          if (useScreenBlend) {
+            // RGB premultiplied by pattern × source alpha. Alpha pinned to
+            // 255 because screen blend reads RGB and ignores alpha;
+            // contribution is entirely encoded in the RGB values.
+            const rgbExpr = (ch) => `${ch}(X\\,Y)*alpha(X\\,Y)/255*(${pattern})`;
+            parts.push(
+              `[${inputIdx}:v]trim=duration=${winDur.toFixed(3)},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB,scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=bilinear,crop=${outW}:${outH},format=rgba,geq=r='${rgbExpr('r')}':g='${rgbExpr('g')}':b='${rgbExpr('b')}':a='255'[ov${li}]`
+            );
+          } else {
+            const alphaExpr = `(${pattern})*alpha(X\\,Y)`;
+            parts.push(
+              `[${inputIdx}:v]trim=duration=${winDur.toFixed(3)},setpts=PTS-STARTPTS+${start.toFixed(3)}/TB,scale=${outW}:${outH}:force_original_aspect_ratio=increase:flags=bilinear,crop=${outW}:${outH},format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='${alphaExpr}'[ov${li}]`
+            );
+          }
+        }
+        if (useScreenBlend) {
+          // Screen blend: result = 1 - (1-base)*(1-overlay). Brightens
+          // proportionally, never washes out. Matches CSS mix-blend-mode:
+          // screen in the preview pixel-for-pixel.
+          parts.push(`[${curLabel}][ov${li}]blend=all_mode=screen:enable='between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})':shortest=0[${nextLabel}]`);
+        } else {
+          parts.push(`[${curLabel}][ov${li}]overlay=0:0:format=auto:eof_action=pass:enable='between(t\\,${start.toFixed(3)}\\,${end.toFixed(3)})'[${nextLabel}]`);
+        }
       }
       curLabel = nextLabel;
     }
@@ -1385,15 +1705,39 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
   // 6. Final pass: silent video + full audio + captions + light fx → output.
   // Encoder args resolved by helper — VideoToolbox HW on macOS, libx264
   // elsewhere.
-  await run('ffmpeg', [
+  //
+  // Use runWithProgress so the encoder's actual frame-by-frame progress
+  // flows back to the UI. This step is 80-95% of the total compile time,
+  // so without live progress the UI looks frozen on "Burning captions…"
+  // for several minutes. We map ffmpeg's 0..1 into 80..98 of the report
+  // percentage and surface speed + fps in the status text.
+  const expectedOutputDur = (await probe(silentCompiledPath).catch(() => ({ duration: 0 }))).duration || 0;
+  // Parallelism. Default ffmpeg uses a single thread for filter_complex
+  // -- on a 10-core M-series chip this means 13 stacked geq/overlay
+  // filters get to use ONE core while the other nine sit idle, which
+  // is exactly the "VideoToolbox at 0.08x realtime" pattern. -threads
+  // and -filter_complex_threads both default to "auto" which actually
+  // *does* parallelise some filters (scale, format, eq) but NOT geq
+  // by default. Explicitly setting filter_complex_threads >= logical
+  // CPU count forces slice-threading inside geq too, which is the
+  // single biggest win for a workflow like this one with many
+  // simultaneous geq overlays.
+  const cpuCount = os.cpus().length;
+  const threadArgs = [
+    '-threads', String(cpuCount),
+    '-filter_complex_threads', String(cpuCount),
+    '-filter_threads', String(cpuCount),
+  ];
+  await runWithProgress('ffmpeg', [
     '-y',
+    ...threadArgs,
     '-i', silentCompiledPath,
     '-i', fullAudioPath,
     ...lightInputs,
     '-filter_complex', filterComplex,
     '-map', '[v]',
     '-map', '1:a',
-    ...videoEncoderArgs(videoMode, 'final'),
+    ...videoEncoderArgs(videoMode, 'final', { staticContent, previewMode }),
     '-c:a', 'aac',
     '-b:a', '192k',
     '-ar', '48000',
@@ -1401,7 +1745,26 @@ export async function compileStoryFinal({ workflowDir, scenes, outputPath, onPro
     '-shortest',
     '-movflags', '+faststart',
     outputPath,
-  ]);
+  ], {
+    totalSec: expectedOutputDur,
+    onProgress: ({ pct, fps, speed, timeSec, totalSec }) => {
+      // Throttle: report() awaits, but onProgress fires once per ffmpeg
+      // status block (~1/sec) so we don't need our own throttle here.
+      const overallPct = 80 + pct * 18; // 80..98
+      const fmtMMSS = (s) => {
+        const m = Math.floor(s / 60);
+        const ss = Math.floor(s % 60);
+        return `${m}:${String(ss).padStart(2, '0')}`;
+      };
+      const remainSec = (speed > 0 && totalSec > 0)
+        ? Math.max(0, (totalSec - timeSec) / speed)
+        : 0;
+      const speedStr = speed > 0 ? `${speed.toFixed(2)}× realtime` : '…';
+      const remainStr = remainSec > 0 ? ` · ${fmtMMSS(remainSec)} left` : '';
+      const label = `Encoding final mp4 · ${fmtMMSS(timeSec)} / ${fmtMMSS(totalSec)} · ${speedStr}${remainStr}`;
+      report(label, overallPct);
+    },
+  });
 
   // Clean up intermediates. chunkFiles is empty when captions were skipped
   // (long-form path), populated when captions were burned (Shorts path).

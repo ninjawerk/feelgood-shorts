@@ -145,6 +145,47 @@ export default function CompileStage({ workflow: w, onBack, onChange, onNavigate
         )}
       </section>
 
+      {w.clips && w.clips.length > 0 && (
+        <section className="script-section">
+          <h2>🎞 Individual scene clips</h2>
+          <p className="settings-hint">
+            Each silent scene as it was rendered before the final concat. Useful
+            for spotting which scene caused an artifact (light overlay drift,
+            wrong duration, broken caption position) without scrubbing through
+            the full compiled video. Re-render any one of them from the Review
+            stage if it needs fixing.
+          </p>
+          <div className="scene-clips-grid">
+            {w.clips.map((c) => (
+              <div key={c.index} className="scene-clip-card">
+                <div className="scene-clip-header">
+                  <span className="scene-clip-num">Scene {c.index + 1}</span>
+                  {typeof c.duration === 'number' && (
+                    <span className="scene-clip-dur">
+                      {c.duration < 60
+                        ? `${c.duration.toFixed(1)}s`
+                        : `${Math.floor(c.duration / 60)}:${String(Math.round(c.duration % 60)).padStart(2, '0')}`}
+                    </span>
+                  )}
+                </div>
+                <video
+                  className="scene-clip-video"
+                  src={c.videoUrl}
+                  controls
+                  preload="metadata"
+                  playsInline
+                />
+                {c.title && (
+                  <div className="scene-clip-title" title={c.title}>
+                    {c.title.length > 90 ? c.title.slice(0, 88) + '…' : c.title}
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
 
       {error && <div className="error">{error}</div>}
 

@@ -53,8 +53,30 @@ async function workflowDir(id) {
 /**
  * Update the workflow's progress indicator. `progress` is { label, percent }
  * or `null` to clear. Polled by the UI to drive a per-workflow progress bar.
+ *
+ * Throttled to ~3 writes/sec per workflow because ffmpeg progress fires
+ * once per second per encode and we don't want to rewrite the entire
+ * workflows.json on every tick when the actual change is tiny. The
+ * throttle still always lets through label changes and the terminal
+ * null/100% so transitions are visible.
  */
+const _progressLast = new Map(); // id -> { ts, label, percent }
 export function setProgress(id, label, percent) {
+  if (label !== null) {
+    const last = _progressLast.get(id);
+    const now = Date.now();
+    if (
+      last &&
+      last.label === label &&
+      Math.abs(last.percent - percent) < 0.5 &&
+      now - last.ts < 333
+    ) {
+      return Promise.resolve(); // skip — too soon, nothing materially changed
+    }
+    _progressLast.set(id, { ts: now, label, percent });
+  } else {
+    _progressLast.delete(id);
+  }
   return updateWorkflow(id, (w) => {
     w.progress = label === null ? null : { label, percent: Math.max(0, Math.min(100, percent)) };
     return w;
@@ -97,7 +119,7 @@ export async function createWorkflow({
       tone: 'active', // Stories of Reckoning
     },
     'd3318373-43cb-4a2c-a4f5-2bea6eafdd21': {
-      voice: 'pYDLV125o4CgqP8i49Lg',
+      voice: 'MFZUKuGQUsGJPQjTS4wC',
       tone: 'sleep', // Bloom
     },
   };
@@ -561,7 +583,14 @@ async function renderWorkflow(id) {
   // intermediate file so the music's piecewise volume envelope is applied
   // ONCE over the final SFX-mixed audio (otherwise the envelope would
   // drift relative to scene boundaries during SFX timing changes).
-  const sfxList = await resolveSoundEffects(w.soundEffects);
+  // MINIMAL pipeline: skip SFX mixing entirely. The compile only
+  // bakes narration + music + image. SFX are still saved in
+  // workflow.soundEffects so the user can review them on the
+  // Polishing timeline, but they don't end up in the compiled mp4.
+  // Apply SFX in CapCut / DaVinci Resolve on the exported video.
+  // STORY_FORCE_QUALITY=1 reinstates the full SFX mixing path.
+  const forceQuality = String(process.env.STORY_FORCE_QUALITY || '').toLowerCase() === '1';
+  const sfxList = forceQuality ? await resolveSoundEffects(w.soundEffects) : [];
   let preMusicPath = basePath;
   if (sfxList.length > 0) {
     preMusicPath = path.join(OUTPUT_DIR, `${id}-with-sfx.mp4`);
@@ -671,13 +700,128 @@ async function resolveSoundEffects(soundEffects) {
  * Re-mix the current sound-effects list into the previously-rendered base.
  * Fast — only re-encodes audio.
  */
+/**
+ * Fast audio-only re-mix path. Reuses the persisted silent-with-VFX
+ * baseline (`outputPathBase`) and re-applies the current SFX list +
+ * background music + volume curve on top, without re-encoding any
+ * video. Runs in ~10-30s instead of the 5-15min full recompile.
+ *
+ * Used for:
+ *   - Polishing's "Apply SFX (re-mix only)" button (SFX-only changes)
+ *   - Music stage's "Apply music" button (music + curve changes)
+ *
+ * Visual-effect changes (lightEffect, frei0r, tint, etc.) still need
+ * a full recompile -- those are baked into outputPathBase itself.
+ */
+/**
+ * Render a quick low-quality preview with ALL polishing effects baked
+ * in (light overlays, color tints, vignettes, screen shake, frei0r,
+ * atmospherics, SFX, music + curve, film grain, drift, captions).
+ *
+ * Separate from compileStoryFinal's "minimal" production output. The
+ * compile step stays the fast image+narration+music pipeline; this
+ * exists purely so the user can SEE what their polishing edits will
+ * look like before exporting to CapCut or wherever.
+ *
+ * Output lands at data/output/<id>-preview.mp4 -- different file from
+ * the production mp4, so triggering a preview never overwrites or
+ * invalidates the final compile.
+ */
+export async function renderPolishPreview(id, { onProgress, sceneLimit } = {}) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('workflow not found');
+  if (w.sourceMode !== 'story') throw new Error('preview only valid for story workflows');
+  const dir = await workflowDir(id);
+  let clipsWithPaths = (w.clips || [])
+    .filter((c) => c.videoPath)
+    .map((c) => {
+      const scene = w.storyScenes?.[c.index] || {};
+      return {
+        index: c.index,
+        videoPath: c.videoPath,
+        audioPath: path.join(dir, `scene-${c.index}.mp3`),
+        narration: scene.narration || c.caption || '',
+      };
+    });
+  if (clipsWithPaths.length === 0) {
+    throw new Error('no compiled scene clips yet -- finish the Compile stage first, then preview');
+  }
+  // sceneLimit (e.g. 1 = first scene only) is used for fast iteration
+  // during polishing. We slice the clip list AND filter visualEffects
+  // to only those whose window overlaps the included scenes so we
+  // don't waste time rendering effect clips that won't be visible.
+  let visualEffects = w.visualEffects || [];
+  if (Number.isInteger(sceneLimit) && sceneLimit > 0 && sceneLimit < clipsWithPaths.length) {
+    clipsWithPaths = clipsWithPaths.slice(0, sceneLimit);
+    // Compute the time range we'll actually render.
+    const probes = await Promise.all(clipsWithPaths.map((c) => probe(c.videoPath).catch(() => ({ duration: 0 }))));
+    const totalDur = probes.reduce((a, p) => a + (p.duration || 0), 0);
+    visualEffects = visualEffects.filter((e) => {
+      const start = Number(e.atSeconds) || 0;
+      const end = start + (Number(e.durationSec) || 0);
+      // Effect overlaps the included window iff its end is after 0 and
+      // its start is before totalDur.
+      return end > 0 && start < totalDur;
+    });
+  }
+  // Use a different output filename when scene-limited so previews of
+  // the first scene don't overwrite a full-length preview the user
+  // already rendered.
+  const suffix = (Number.isInteger(sceneLimit) && sceneLimit > 0 && sceneLimit < (w.clips || []).length)
+    ? `-preview-s${sceneLimit}.mp4`
+    : '-preview.mp4';
+  const previewPath = path.join(OUTPUT_DIR, `${id}${suffix}`);
+  const { renderParallelPreview } = await import('./preview.js');
+  await renderParallelPreview({
+    clipsWithPaths,
+    visualEffects,
+    workflowDir: dir,
+    outputPath: previewPath,
+    onProgress,
+    mixSoundEffects,
+    mixBackgroundMusic,
+    resolveSoundEffects,
+    workflow: w,
+  });
+  return {
+    previewPath,
+    previewUrl: `/output/${path.basename(previewPath)}?v=${Date.now()}`,
+  };
+}
+
 export async function applySoundEffects(id) {
   const w = await getWorkflow(id);
   if (!w) throw new Error('workflow not found');
   if (!w.outputPathBase) throw new Error('workflow has not been rendered yet');
   const finalPath = path.join(OUTPUT_DIR, `${id}.mp4`);
   const sfxList = await resolveSoundEffects(w.soundEffects);
-  await mixSoundEffects({ basePath: w.outputPathBase, sfxList, outputPath: finalPath });
+  const bgm = w.backgroundMusic;
+
+  // Mirror the compile-time order: SFX over silent base → music over
+  // SFX result. Keeps the music's volume envelope locked to scene
+  // boundaries instead of drifting whenever SFX timings change.
+  let preMusicPath = w.outputPathBase;
+  if (sfxList.length > 0) {
+    preMusicPath = path.join(OUTPUT_DIR, `${id}-with-sfx.mp4`);
+    await mixSoundEffects({ basePath: w.outputPathBase, sfxList, outputPath: preMusicPath });
+  }
+  if (bgm?.path) {
+    await mixBackgroundMusic({
+      basePath: preMusicPath,
+      musicPath: bgm.path,
+      curve: bgm.curve || [],
+      offsetSec: Number(bgm.offsetSec) || 0,
+      loop: bgm.loop !== false,
+      outputPath: finalPath,
+    });
+  } else if (preMusicPath !== finalPath) {
+    // No music selected → the SFX-mixed file IS the final.
+    await fs.copyFile(preMusicPath, finalPath);
+  } else {
+    // No SFX and no music — just copy the silent base.
+    await fs.copyFile(w.outputPathBase, finalPath);
+  }
+
   return updateWorkflow(id, (w) => {
     w.outputPath = finalPath;
     w.soundEffectsApplied = true;
@@ -1021,7 +1165,7 @@ export async function patchWorkflow(id, patch) {
               id: baseId,
               type,
               atSeconds,
-              durationSec: Math.max(0.3, Math.min(30, Number(v.durationSec) || 3)),
+              durationSec: Math.max(0.3, Math.min(600, Number(v.durationSec) || 3)),
               text,
               fontSize: Math.max(16, Math.min(300, Math.round(Number(v.fontSize) || 64))),
               xPct: Math.max(0, Math.min(1, Number(v.xPct) ?? 0.5)),
@@ -1058,7 +1202,10 @@ export async function patchWorkflow(id, patch) {
               id: baseId,
               type: 'lightEffect',
               atSeconds,
-              durationSec: Math.max(0.3, Math.min(30, Number(v.durationSec) || 3)),
+              // Cap at 10 minutes -- long-form videos can have scenes
+              // 60-120s+ and the user may want a single light to cover
+              // the whole scene. 30s was too tight and silently clipped.
+              durationSec: Math.max(0.3, Math.min(600, Number(v.durationSec) || 3)),
               targetSceneIdx,
               maskRect: {
                 xPct: Math.max(0, Math.min(1, Number(mask.xPct) ?? 0.4)),
@@ -1077,6 +1224,7 @@ export async function patchWorkflow(id, patch) {
                 ? String(v.pattern).toLowerCase()
                 : 'breathe',
               intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              speed: Math.max(0.2, Math.min(3, Number(v.speed) ?? 1)),
               glowImagePath: String(v.glowImagePath || ''), // set by /render-glow
               layer,
             };
@@ -1090,7 +1238,7 @@ export async function patchWorkflow(id, patch) {
               id: baseId,
               type: 'colorTint',
               atSeconds,
-              durationSec: Math.max(0.3, Math.min(60, Number(v.durationSec) || 3)),
+              durationSec: Math.max(0.3, Math.min(600, Number(v.durationSec) || 3)),
               targetSceneIdx: Math.max(0, Math.min(99, Math.round(Number(v.targetSceneIdx) || 0))),
               maskRect: {
                 xPct: Math.max(0, Math.min(1, Number(mask.xPct) ?? 0.4)),
@@ -1106,6 +1254,7 @@ export async function patchWorkflow(id, patch) {
                 ? String(v.pattern).toLowerCase()
                 : 'steady',
               intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              speed: Math.max(0.2, Math.min(3, Number(v.speed) ?? 1)),
               tintImagePath: String(v.tintImagePath || ''),
               layer,
             };
@@ -1119,7 +1268,7 @@ export async function patchWorkflow(id, patch) {
               id: baseId,
               type: 'selectiveDesaturate',
               atSeconds,
-              durationSec: Math.max(0.3, Math.min(60, Number(v.durationSec) || 3)),
+              durationSec: Math.max(0.3, Math.min(600, Number(v.durationSec) || 3)),
               targetSceneIdx: Math.max(0, Math.min(99, Math.round(Number(v.targetSceneIdx) || 0))),
               maskRect: {
                 xPct: Math.max(0, Math.min(1, Number(mask.xPct) ?? 0.4)),
@@ -1135,6 +1284,7 @@ export async function patchWorkflow(id, patch) {
                 ? String(v.pattern).toLowerCase()
                 : 'steady',
               intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              speed: Math.max(0.2, Math.min(3, Number(v.speed) ?? 1)),
               desatImagePath: String(v.desatImagePath || ''),
               layer,
             };
@@ -1146,7 +1296,7 @@ export async function patchWorkflow(id, patch) {
               id: baseId,
               type: 'vignette',
               atSeconds,
-              durationSec: Math.max(0.3, Math.min(60, Number(v.durationSec) || 3)),
+              durationSec: Math.max(0.3, Math.min(600, Number(v.durationSec) || 3)),
               // 0..1; tighter (smaller) = harsher fall-off
               radius: Math.max(0.2, Math.min(1.0, Number(v.radius) ?? 0.55)),
               // 0..1; max darkness at the corner pixels
@@ -1155,6 +1305,7 @@ export async function patchWorkflow(id, patch) {
                 ? String(v.pattern).toLowerCase()
                 : 'breathe',
               intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              speed: Math.max(0.2, Math.min(3, Number(v.speed) ?? 1)),
               layer,
             };
           }
@@ -1175,6 +1326,7 @@ export async function patchWorkflow(id, patch) {
                 ? String(v.pattern).toLowerCase()
                 : 'lightning',
               intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 0.7)),
+              speed: Math.max(0.2, Math.min(3, Number(v.speed) ?? 1)),
               layer,
             };
           }
@@ -1188,7 +1340,7 @@ export async function patchWorkflow(id, patch) {
               id: baseId,
               type,
               atSeconds,
-              durationSec: Math.max(0.3, Math.min(60, Number(v.durationSec) || 5)),
+              durationSec: Math.max(0.3, Math.min(600, Number(v.durationSec) || 5)),
               density: Math.max(0, Math.min(1, Number(v.density) ?? 0.5)),
               speed: Math.max(0.2, Math.min(3, Number(v.speed) ?? 1)),
               color: /^#[0-9a-fA-F]{6}$/.test(String(v.color || ''))
@@ -1220,6 +1372,7 @@ export async function patchWorkflow(id, patch) {
                 ? String(v.pattern).toLowerCase()
                 : 'steady',
               intensity: Math.max(0, Math.min(1.5, Number(v.intensity) ?? 1.0)),
+              speed: Math.max(0.2, Math.min(3, Number(v.speed) ?? 1)),
               layer,
             };
           }
@@ -1244,7 +1397,7 @@ export async function patchWorkflow(id, patch) {
               type: 'frei0r',
               plugin: def.id,
               atSeconds,
-              durationSec: Math.max(0.1, Math.min(60, Number(v.durationSec) || 3)),
+              durationSec: Math.max(0.1, Math.min(600, Number(v.durationSec) || 3)),
               params,
               pattern: VALID_PATTERNS.has(String(v.pattern || '').toLowerCase())
                 ? String(v.pattern).toLowerCase()
@@ -1294,6 +1447,36 @@ export async function patchWorkflow(id, patch) {
     // clobber the optimized output. The Rebuild button clears this flag
     // when it runs again; user can also blur the action prompt to mark
     // dirty if needed.
+    // Polishing preview state: previewPath = where the preview mp4 lives,
+    // previewRenderedAt = ISO timestamp used as a cache-buster on the UI.
+    // Set by the /preview endpoint after a successful render. progress is
+    // also accepted here so the preview's background job can drive the
+    // existing workflow.progress UI element.
+    if (typeof patch.previewPath === 'string' || patch.previewPath === null) {
+      w.previewPath = patch.previewPath || null;
+    }
+    if (typeof patch.previewRenderedAt === 'string' || patch.previewRenderedAt === null) {
+      w.previewRenderedAt = patch.previewRenderedAt || null;
+    }
+    // outputPath + renderedAt are normally set by the compile pipeline,
+    // but the "Use as upload target" button in the preview modal also
+    // assigns them so the Upload stage picks up the recorded mp4.
+    if (typeof patch.outputPath === 'string' || patch.outputPath === null) {
+      w.outputPath = patch.outputPath || null;
+    }
+    if (typeof patch.renderedAt === 'string' || patch.renderedAt === null) {
+      w.renderedAt = patch.renderedAt || null;
+    }
+    if (patch.progress !== undefined) {
+      if (patch.progress === null) {
+        w.progress = null;
+      } else if (typeof patch.progress === 'object') {
+        w.progress = {
+          label: String(patch.progress.label || '').slice(0, 240),
+          percent: Math.max(0, Math.min(100, Number(patch.progress.percent) || 0)),
+        };
+      }
+    }
     if (
       !patch.skipRebuildComposed &&
       (patch.storyContext !== undefined || Array.isArray(patch.storyScenes)) &&
@@ -2126,6 +2309,127 @@ export async function rejectWorkflow(id) {
   await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   if (w.outputPath) await fs.rm(w.outputPath, { force: true }).catch(() => {});
   await deleteWorkflow(id);
+}
+
+/**
+ * Purge the heavy media for a workflow (images + videos) without deleting
+ * the workflow record or its script. Useful when a Bloom long-form has
+ * stale Kratos likeness etc. and you want to free disk + force a regen,
+ * but keep all the narration text, image prompts, SFX picks, music curve,
+ * timeline edits, and so on. Narration MP3s are also KEPT so the user
+ * doesn't burn ElevenLabs credits re-narrating.
+ *
+ * Deletes:
+ *   data/workflows/<id>/scene-N.png
+ *   data/workflows/<id>/scene-N-variant-*.png
+ *   data/workflows/<id>/scene-N-glow-*.png
+ *   data/workflows/<id>/scene-N-mask-*.png
+ *   data/workflows/<id>/scene-N-tint-*.png
+ *   data/workflows/<id>/scene-N-desat-*.png
+ *   data/workflows/<id>/clip-*.mp4
+ *   data/workflows/<id>/_preview-cache/
+ *   data/workflows/<id>/_preview-narration.mp3 (regenerable from scene MP3s)
+ *   data/output/<id>.mp4 (the compiled final)
+ *   data/output/<id>-base.mp4 (cached base preview)
+ *   data/output/<id>-preview*.mp4 (any preview variants)
+ *   data/output/<id>-preview-recorded.{mp4,webm} (recorded live preview)
+ *   data/thumbs/<id>/
+ *
+ * Keeps:
+ *   - The workflow JSON record (storyContext, storyScenes prompts/narration,
+ *     visualEffects, soundEffects, backgroundMusic, voiceSettings, profile)
+ *   - data/workflows/<id>/scene-N.mp3 (narration audio — expensive to remake)
+ *
+ * Also resets state fields tied to deleted media so the workflow shows as
+ * "needs rendering" rather than "done" in the UI.
+ */
+export async function purgeWorkflowMedia(id) {
+  const w = await getWorkflow(id);
+  if (!w) throw new Error('not found');
+  const dir = path.join(WORKFLOWS_DIR, id);
+  const removed = { images: 0, videos: 0, cache: 0, output: 0, thumbs: 0 };
+
+  // 1. Walk the workflow's own dir and remove image + video + cache files,
+  //    keeping scene-*.mp3 narrations.
+  try {
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const e of entries) {
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        // _preview-cache/ — drop entirely
+        if (e.name.startsWith('_')) {
+          await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+          removed.cache++;
+        }
+        continue;
+      }
+      // Preserve scene narration MP3s. Everything else image-like or
+      // video-like gets removed.
+      if (/^scene-\d+\.mp3$/.test(e.name)) continue;
+      if (e.name.endsWith('.png') || e.name.endsWith('.jpg') || e.name.endsWith('.jpeg')) {
+        await fs.rm(full, { force: true }).catch(() => {});
+        removed.images++;
+      } else if (e.name.endsWith('.mp4') || e.name.endsWith('.webm') || e.name.endsWith('.mov')) {
+        await fs.rm(full, { force: true }).catch(() => {});
+        removed.videos++;
+      } else if (e.name === '_preview-narration.mp3') {
+        // Regenerable concat of scene MP3s — safe to drop.
+        await fs.rm(full, { force: true }).catch(() => {});
+        removed.cache++;
+      }
+    }
+  } catch {
+    // No workflow dir yet — nothing to purge there.
+  }
+
+  // 2. data/output/<id>*.{mp4,webm} — final compile + any preview variants.
+  const outputDir = path.resolve('data/output');
+  try {
+    const entries = await fs.readdir(outputDir);
+    for (const name of entries) {
+      if (!name.startsWith(id)) continue;
+      if (!/\.(mp4|webm|mov)$/i.test(name)) continue;
+      await fs.rm(path.join(outputDir, name), { force: true }).catch(() => {});
+      removed.output++;
+    }
+  } catch {}
+
+  // 3. data/thumbs/<id>/ — entire dir.
+  try {
+    const thumbDir = path.resolve('data/thumbs', id);
+    await fs.rm(thumbDir, { recursive: true, force: true }).catch(() => {});
+    removed.thumbs++;
+  } catch {}
+
+  // 4. Reset state fields that point at deleted media, and clear pickedVariantIdx
+  //    per scene since the variant PNGs are gone. The narration, prompts,
+  //    soundEffects, visualEffects, backgroundMusic, etc. all stay.
+  await updateWorkflow(id, (w) => {
+    w.outputPath = null;
+    w.renderedAt = null;
+    w.compiledAt = null;
+    w.previewPath = null;
+    w.previewRenderedAt = null;
+    w.imagesUpdatedAt = null;
+    w.clips = [];
+    w.soundEffectsApplied = false;
+    // Drop per-scene picked variant index + variant array + image-built marker
+    // — all of those tracked deleted PNGs.
+    (w.storyScenes || []).forEach((s) => {
+      s.variants = [];
+      s.pickedVariantIdx = null;
+      s.pickedAt = null;
+      s.imageBuiltFromPrompt = '';
+    });
+    // Status: 'script-ready' is the right re-entry point — the script is
+    // intact, variants need regenerating before pick → clips → compile.
+    w.status = 'script-ready';
+    w.progress = null;
+    w.error = null;
+    return w;
+  });
+
+  return removed;
 }
 
 /**

@@ -248,6 +248,7 @@ export async function buildLiveTimelineLog(workflow, { workflowDir } = {}) {
             params: v.params || {},
             pattern: v.pattern,
             intensity: v.intensity,
+            speed: v.speed ?? 1,
             durationSec: d,
             layer: Math.max(0, Math.min(7, Math.round(Number(v.layer) || 0))),
             idx,
@@ -266,6 +267,7 @@ export async function buildLiveTimelineLog(workflow, { workflowDir } = {}) {
             spill: v.spill,
             pattern: v.pattern,
             intensity: v.intensity,
+            speed: v.speed ?? 1,
             glowImagePath: v.glowImagePath,
             durationSec: d,
             layer: Math.max(0, Math.min(7, Math.round(Number(v.layer) || 0))),
@@ -601,10 +603,30 @@ export function renderTimelineHtml(log) {
          <section class="sb-section">
            <h3 class="sb-h">Actions</h3>
            <button id="save-btn" class="btn primary sb-btn" disabled>Save changes</button>
-           <button id="apply-sfx-btn" class="btn sb-btn">Apply SFX (re-mix only)</button>
+           <button id="record-preview-btn" class="btn sb-btn primary" title="Play the polishing video at 1× realtime and record what you see (video + light overlays + SFX + music) as a WebM file. No ffmpeg, no waiting on filter renders.">🎥 Record live preview</button>
+           <label class="sb-check-inline" title="Record only scene 1 instead of the whole video. Cuts iteration time from minutes to seconds."><input id="preview-first-scene-toggle" type="checkbox"/> <span>First scene only (fast)</span></label>
+           <label class="sb-check-inline" title="Bump recording bitrate to ~12 Mbps video / 320 kbps audio and use a higher-quality re-encode (CRF 20) for the MP4. Output looks nearly identical to the source mp4. Off = 4 Mbps draft quality."><input id="preview-full-quality-toggle" type="checkbox"/> <span>Full quality (higher bitrate)</span></label>
            <button id="suggest-vfx-btn" class="btn sb-btn" title="Use Gemini to add a batch of effects keyed to the narration">✨ AI suggest VFX</button>
+           <button id="reveal-mp4-btn" class="btn sb-btn" title="Reveal the compiled mp4 in Finder so you can drag it into CapCut / DaVinci Resolve / etc for polish work outside this pipeline">📂 Reveal mp4 in Finder</button>
            <button id="reset-timeline-btn" class="btn sb-btn danger" title="Wipe all SFX, visual effects, and the BGM volume curve">Reset timeline</button>
+           <!-- Hidden buttons retained because legacy event listeners + the
+                "compile from polishing" / "apply sfx" flows are still wired
+                in JS; we just don't expose them in the sidebar anymore.
+                Click handlers no-op when hidden. -->
+           <button id="preview-effects-btn" style="display:none"></button>
+           <button id="compile-effects-btn" style="display:none"></button>
+           <button id="apply-sfx-btn" style="display:none"></button>
            <div id="status" class="status sb-status"></div>
+           <div id="preview-progress" class="preview-progress" style="display:none">
+             <div class="preview-progress-label">
+               <span id="preview-progress-text">Starting…</span>
+               <span id="preview-progress-pct" class="preview-progress-pct">0%</span>
+             </div>
+             <div class="preview-progress-track">
+               <div id="preview-progress-fill" class="preview-progress-fill"></div>
+             </div>
+             <div id="preview-scene-dots" class="preview-scene-dots"></div>
+           </div>
          </section>
          <!-- Hidden anchors so the existing modal openers stay reachable -->
          <button id="add-sfx-btn" style="display:none"></button>
@@ -721,6 +743,9 @@ export function renderTimelineHtml(log) {
                <label class="vfx-label">Intensity <span id="simple-effect-intensity-ro" class="db-readout">1.00</span>
                  <input id="simple-effect-intensity" type="range" min="0" max="1.5" step="0.05" value="1"/>
                </label>
+               <label class="vfx-label" title="Time multiplier on the pattern. 1× = default tempo. 2× makes everything (lightning strikes, breathe cycles, candle flickers) happen twice as fast. 0.5× = half speed (slow, lingering pulses).">Speed <span id="simple-effect-speed-ro" class="db-readout">1.0×</span>
+                 <input id="simple-effect-speed" type="range" min="0.2" max="3" step="0.1" value="1"/>
+               </label>
              </div>
              <!-- Effect-specific controls injected here by JS -->
              <div id="simple-effect-extras"></div>
@@ -828,6 +853,9 @@ export function renderTimelineHtml(log) {
                <label class="vfx-label">Feather (px) <span id="light-feather-ro" class="db-readout">24</span>
                  <input id="light-feather" type="range" min="0" max="120" step="2" value="24"/>
                </label>
+               <label class="vfx-label" title="Time multiplier on the pattern. 1× = default tempo. 2× makes lightning strike twice as often, breathe pulse twice as fast, candle flicker faster, etc. 0.5× = half speed (slow, lingering pulses).">Speed <span id="light-speed-ro" class="db-readout">1.0×</span>
+                 <input id="light-speed" type="range" min="0.2" max="3" step="0.1" value="1"/>
+               </label>
              </div>
              <!-- lightEffect-only params: brightness / warmth / spill control the
                   glow's color + halo. Hidden when this modal is rendering a tint
@@ -862,7 +890,6 @@ export function renderTimelineHtml(log) {
              </div>
              <div id="light-status" class="search-status">Pick a scene and click Auto-detect to get started.</div>
              <div class="vfx-row">
-               <button id="light-regen" class="btn">↻ Regenerate</button>
                <button id="light-add-btn" class="add" disabled>+ Add to timeline</button>
              </div>
            </div>
@@ -994,6 +1021,24 @@ export function renderTimelineHtml(log) {
   .sb-status { font-size: 11px; color: #94a3b8; margin-top: 4px; min-height: 14px; }
   .sb-status.ok { color: #4ade80; }
   .sb-status.err { color: #f87171; }
+  /* Inline checkbox under the Preview button, for the "first scene only"
+     fast-iteration toggle. Same look as the manual checklist items but
+     more compact so it sits flush under the button. */
+  .sb-check-inline { display: flex; align-items: center; gap: 6px; font-size: 11px; color: #94a3b8; cursor: pointer; padding: 2px 2px 4px; user-select: none; }
+  .sb-check-inline:hover { color: #cbd5e1; }
+  .sb-check-inline input[type="checkbox"] { width: 12px; height: 12px; accent-color: #fbbf24; flex-shrink: 0; }
+  .sb-check-inline:has(input:checked) { color: #fbbf24; }
+  /* ───── Preview progress panel ───── */
+  .preview-progress { margin-top: 8px; padding: 8px 10px; background: #0a0c11; border: 1px solid #1e293b; border-radius: 6px; display: flex; flex-direction: column; gap: 6px; }
+  .preview-progress-label { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 11px; color: #cbd5e1; }
+  .preview-progress-pct { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #fbbf24; font-weight: 600; }
+  .preview-progress-track { width: 100%; height: 6px; background: #1e293b; border-radius: 3px; overflow: hidden; }
+  .preview-progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #fbbf24, #f59e0b); border-radius: 3px; transition: width 0.4s ease-out; }
+  .preview-scene-dots { display: flex; gap: 3px; flex-wrap: wrap; margin-top: 2px; }
+  .preview-scene-dots .dot { flex: 1; min-width: 10px; height: 4px; background: #1e293b; border-radius: 2px; transition: background 0.2s; }
+  .preview-scene-dots .dot.done { background: #4ade80; }
+  .preview-scene-dots .dot.active { background: #fbbf24; animation: pulse 1.5s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.5; } }
   @media (max-width: 900px) {
     .page-layout { flex-direction: column; }
     .sidebar { position: static; width: 100%; flex: none; height: auto; max-height: none; border-left: none; border-top: 1px solid #1e293b; }
@@ -1001,7 +1046,7 @@ export function renderTimelineHtml(log) {
   h1 { font-size: 16px; font-weight: 600; margin: 0 0 6px; }
   .meta { display: flex; gap: 14px; flex-wrap: wrap; color: #94a3b8; font-size: 12px; margin-bottom: 10px; }
   .meta code { color: #f1f5f9; background: #1e293b; padding: 1px 6px; border-radius: 4px; font-size: 11px; }
-  video { display: block; width: 100%; max-width: 640px; background: #000; border-radius: 8px; margin-bottom: 6px; }
+  video { display: block; width: 100%; max-width: 1100px; background: #000; border-radius: 8px; margin-bottom: 6px; }
   .player-meta { display: flex; gap: 14px; font-size: 11px; color: #94a3b8; margin-bottom: 14px; font-family: ui-monospace, monospace; align-items: center; flex-wrap: wrap; }
   .player-meta .hint { font-family: ui-sans-serif, system-ui; color: #64748b; }
   .no-video { background: #1e293b; border: 1px dashed #475569; padding: 14px; border-radius: 6px; margin-bottom: 14px; font-size: 12px; color: #cbd5e1; }
@@ -1108,7 +1153,7 @@ export function renderTimelineHtml(log) {
   .results li .add:hover { background: #1d4ed8; }
   .results li .add:disabled { background: #1e293b; border-color: #334155; color: #475569; cursor: not-allowed; }
   /* Video player + on-video text-overlay preview layer */
-  .player-wrap { position: relative; width: 100%; max-width: 640px; margin-bottom: 6px; }
+  .player-wrap { position: relative; width: 100%; max-width: 1100px; margin-bottom: 6px; }
   .player-wrap video { display: block; width: 100%; background: #000; border-radius: 8px; margin: 0; }
   .vfx-overlay-layer { position: absolute; inset: 0; pointer-events: none; overflow: hidden; border-radius: 8px; }
   /* Light-effect overlay layer — sits between video and text overlays.
@@ -1561,6 +1606,18 @@ ${interactive ? `<script>
       if (!rec) return;
       const a = new Audio(\`/sfx/\${encodeURIComponent(rec.filename)}\`);
       a.preload = 'auto';
+      // Attach to a hidden container so the live-record path's
+      // querySelectorAll('audio,video') can find it and wire it into
+      // the Web Audio graph for recording. new Audio() alone creates
+      // a detached element that nothing can discover.
+      let host = document.getElementById('sfx-audio-host');
+      if (!host) {
+        host = document.createElement('div');
+        host.id = 'sfx-audio-host';
+        host.style.cssText = 'position:absolute;left:-9999px;width:0;height:0;overflow:hidden';
+        document.body.appendChild(host);
+      }
+      host.appendChild(a);
       sfxAudioPool.set(evt.id, a);
     },
     onSeek(_t) {
@@ -1580,22 +1637,38 @@ ${interactive ? `<script>
       // If the playhead jumped backwards (manual seek into earlier section),
       // reset firedThisRun so SFX in the new range can fire again.
       if (t + 0.001 < this.lastTickT) this.firedThisRun.clear();
+      const prevT = this.lastTickT;
       this.lastTickT = t;
       for (const evt of state.sfx) {
         this.ensureAudioFor(evt);
         const a = sfxAudioPool.get(evt.id);
         if (!a) continue;
         const start = +evt.atSeconds || 0;
-        // Fire when playhead is within a small window of the start time AND
-        // we haven't already fired this run.
-        if (!this.firedThisRun.has(evt.id) && t >= start && t < start + 0.15) {
+        // Fire when the playhead crossed the start time since the LAST
+        // tick OR we are currently sitting within the start window.
+        // The old code used a fixed 0.15s window, which could miss
+        // firings on slow ticks (e.g. after a long-running scheduler
+        // tick or when the tab was briefly throttled). Catching the
+        // actual crossing covers any gap between two ticks regardless
+        // of size.
+        const crossed = !this.firedThisRun.has(evt.id) && prevT <= start && t >= start;
+        const insideWindow = !this.firedThisRun.has(evt.id) && t >= start && t < start + 0.25;
+        if (crossed || insideWindow) {
           this.firedThisRun.add(evt.id);
           try {
             a.currentTime = Math.max(0, t - start);
             const linear = Math.pow(10, (evt.volumeDb || 0) / 20);
             a.volume = Math.max(0, Math.min(1, linear));
-            a.play().catch(() => {});
-          } catch {}
+            // Surface play() rejections (autoplay policy, codec issues,
+            // unloaded media) to the console so we can debug instead of
+            // failing silently. Most common cause is a browser refusing
+            // to start audio without a recent user gesture.
+            a.play().catch((err) => {
+              console.warn('[sfx] play failed for', evt.id, err && err.message);
+            });
+          } catch (err) {
+            console.warn('[sfx] tick error for', evt.id, err && err.message);
+          }
         }
       }
     },
@@ -1611,9 +1684,12 @@ ${interactive ? `<script>
   // burned-in compile.
   const lightOverlayLayer = document.getElementById('light-overlay-layer');
   const lightNodes = new Map(); // event id → <img>
-  function patternValueJs(pattern, tRel, intensity) {
+  function patternValueJs(pattern, tRel, intensity, speed) {
     const I = Math.max(0, Math.min(1.5, Number(intensity) || 1));
-    const T = tRel;
+    // speed > 1 compresses time, < 1 elongates. Default 1.0 keeps the
+    // historical behaviour for any effect saved before the slider shipped.
+    const S = Math.max(0.05, Number(speed) || 1);
+    const T = tRel * S;
     switch (pattern) {
       case 'steady': return I;
       case 'breathe': return I * (0.45 + 0.45 * Math.sin(T * Math.PI * 0.7));
@@ -1623,8 +1699,23 @@ ${interactive ? `<script>
       case 'crt': return I * (0.78 + 0.18 * Math.sin(T * 60));
       case 'fluorescent-stutter':
         return I * ((T % 0.32) < 0.06 ? 0.10 : 0.92);
-      case 'lightning':
-        return I * (((T % 0.7) < 0.04 || ((T + 0.31) % 0.7) < 0.05) ? 1.0 : 0.0);
+      case 'lightning': {
+        // Mirrors patternExpression() in light-effects.js — short
+        // razor-tip strikes with cubic-decay halo for the fade-out.
+        const halo = (x) => {
+          const v = Math.max(0, x - 0.86) / 0.14;
+          return v * v * v * 0.45;
+        };
+        const strike = (x) => (x > 0.97 ? 1.0 : 0);
+        const x1 = Math.sin(T * 1.618 + 1.3) * Math.sin(T * 0.7 + 2.1);
+        const x2 = Math.sin(T * 2.718 + 1.7) * Math.cos(T * 0.43 + 0.9);
+        const x3 = Math.sin(T * 0.314 + 0.5) * Math.sin(T * 1.13 + 3.7);
+        return I * (
+          (strike(x1) + halo(x1)) +
+          0.85 * (strike(x2) + halo(x2)) +
+          0.7 * (strike(x3) + halo(x3))
+        );
+      }
       default: return I;
     }
   }
@@ -1638,8 +1729,13 @@ ${interactive ? `<script>
       if (lightOverlayLayer) lightOverlayLayer.appendChild(node);
       lightNodes.set(v.id, node);
     }
-    // Sync src in case glowImagePath changed (regenerate produced a new file)
-    const wantSrc = '/api/workflows/' + encodeURIComponent('${log.workflowId}') + '/glow/' + encodeURIComponent(v.glowImagePath);
+    // Sync src in case glowImagePath changed OR the same filename was
+    // overwritten on disk (edit + regenerate reuses effectId so the
+    // filename is stable, but the contents change). v.glowVersion is
+    // bumped to a fresh Date.now() on every regenerate so it becomes
+    // part of the URL and forces the browser past its image cache.
+    const base = '/api/workflows/' + encodeURIComponent('${log.workflowId}') + '/glow/' + encodeURIComponent(v.glowImagePath);
+    const wantSrc = base + (v.glowVersion ? '?v=' + v.glowVersion : '');
     if (node.dataset.lastSrc !== wantSrc) {
       node.src = wantSrc;
       node.dataset.lastSrc = wantSrc;
@@ -1657,7 +1753,7 @@ ${interactive ? `<script>
         if (t >= start && t < end) {
           seen.add(v.id);
           const node = ensureLightNode(v);
-          const alpha = Math.max(0, Math.min(1, patternValueJs(v.pattern, t - start, v.intensity)));
+          const alpha = Math.max(0, Math.min(1, patternValueJs(v.pattern, t - start, v.intensity, v.speed)));
           node.style.opacity = alpha.toFixed(3);
         }
       }
@@ -1731,7 +1827,7 @@ ${interactive ? `<script>
           const end = start + (+v.durationSec || 0);
           if (t >= start && t < end) {
             const tRel = t - start;
-            const gain = patternValueJs(v.pattern, tRel, v.intensity ?? 1);
+            const gain = patternValueJs(v.pattern, tRel, v.intensity ?? 1, v.speed);
             const mag = (+v.magnitude || 0.025) * gain;
             const freq = +v.frequency || 18;
             shakeX += Math.sin(tRel * freq * 2 * Math.PI) * wrapRect.width * mag;
@@ -1746,7 +1842,7 @@ ${interactive ? `<script>
         seen.add(v.id);
         const node = ensureSimpleFxNode(v);
         const tRel = t - start;
-        const alpha = Math.max(0, Math.min(1, patternValueJs(v.pattern, tRel, v.intensity ?? 1)));
+        const alpha = Math.max(0, Math.min(1, patternValueJs(v.pattern, tRel, v.intensity ?? 1, v.speed)));
         node.style.display = '';
         if (v.type === 'vignette') {
           const radius = +v.radius ?? 0.55;
@@ -2146,10 +2242,12 @@ ${interactive ? `<script>
   const lightWarmth = document.getElementById('light-warmth');
   const lightSpill = document.getElementById('light-spill');
   const lightFeather = document.getElementById('light-feather');
+  const lightSpeed = document.getElementById('light-speed');
   const lightStatus = document.getElementById('light-status');
   const lightRegen = document.getElementById('light-regen');
   const lightAddBtn = document.getElementById('light-add-btn');
   const lightIntensityRo = document.getElementById('light-intensity-ro');
+  const lightSpeedRo = document.getElementById('light-speed-ro');
   const lightBrightnessRo = document.getElementById('light-brightness-ro');
   const lightWarmthRo = document.getElementById('light-warmth-ro');
   const lightSpillRo = document.getElementById('light-spill-ro');
@@ -2228,6 +2326,7 @@ ${interactive ? `<script>
     lightWarmthRo.textContent = (+lightWarmth.value).toFixed(1);
     lightSpillRo.textContent = Math.round((+lightSpill.value) * 100) + '%';
     lightFeatherRo.textContent = String(+lightFeather.value);
+    if (lightSpeedRo && lightSpeed) lightSpeedRo.textContent = (+lightSpeed.value).toFixed(1) + '×';
     if (tintHueRo && tintHue) tintHueRo.textContent = String(+tintHue.value);
     if (tintSatBoostRo && tintSatBoost) {
       const v = +tintSatBoost.value;
@@ -2235,7 +2334,7 @@ ${interactive ? `<script>
     }
     if (desatAmountRo && desatAmount) desatAmountRo.textContent = (+desatAmount.value).toFixed(2);
   }
-  for (const el of [lightIntensity, lightBrightness, lightWarmth, lightSpill, lightFeather, tintHue, tintSatBoost, desatAmount]) {
+  for (const el of [lightIntensity, lightBrightness, lightWarmth, lightSpill, lightFeather, lightSpeed, tintHue, tintSatBoost, desatAmount]) {
     if (el) el.addEventListener('input', updateLightReadouts);
   }
   updateLightReadouts();
@@ -2292,6 +2391,7 @@ ${interactive ? `<script>
     lightPattern.value = e.pattern || (e.type === 'lightEffect' ? 'breathe' : 'steady');
     lightIntensity.value = e.intensity ?? 1.0;
     lightFeather.value = e.feather ?? 24;
+    if (lightSpeed) lightSpeed.value = e.speed ?? 1;
     // Per-kind param restoration.
     if (e.type === 'lightEffect') {
       lightBrightness.value = e.brightness ?? 0.35;
@@ -2726,9 +2826,10 @@ ${interactive ? `<script>
       lightStatus.textContent = 'Click Auto-detect first.';
       return;
     }
+
     lightStatus.textContent = 'Rendering glow pass…';
     lightStatus.className = 'search-status';
-    lightRegen.disabled = true;
+    if (lightRegen) lightRegen.disabled = true;
     lightAddBtn.disabled = true;
     try {
       // Reuse the same effectId in EDIT mode so the glow filename stays
@@ -2789,6 +2890,9 @@ ${interactive ? `<script>
       lightDraft.glowUrl = url;
       lightDraft.maskImagePath = j.maskImagePath || '';
       lightDraft.maskPolygon = [];
+      // Bump version so the timeline overlay reloads the (possibly
+      // overwritten-on-disk) PNG past the browser cache after save.
+      lightDraft.glowVersion = Date.now();
       if (url) {
         lightGlowImg.src = url + '?v=' + Date.now();
         lightGlowImg.style.display = '';
@@ -2801,24 +2905,30 @@ ${interactive ? `<script>
       lightStatus.textContent = 'Render failed: ' + err.message;
       lightStatus.className = 'search-status err';
     } finally {
-      lightRegen.disabled = false;
+      if (lightRegen) lightRegen.disabled = false;
     }
   }
-  lightRegen.addEventListener('click', regenerateGlow);
+  if (lightRegen) lightRegen.addEventListener('click', regenerateGlow);
 
   lightAddBtn.addEventListener('click', async () => {
-    if (!lightDraft) {
-      lightStatus.textContent = 'Click Auto-detect first to pick a region.';
-      lightStatus.className = 'search-status err';
-      return;
-    }
-    // Forgiving path: if no glow has been rendered (e.g. the user dragged
-    // sliders after the last render and never clicked Regenerate), do it
-    // now so the placed effect actually has a glow PNG to overlay.
-    if (!lightDraft.glowImagePath) {
-      await regenerateGlow();
-      if (!lightDraft.glowImagePath) return; // render failed; status already set
-    }
+    // Always re-render the glow PNG on save. Baked params (brightness,
+    // warmth, spill for lightEffect; hue, satBoost for tint; amount for
+    // desaturate; plus feather, mask shape) only affect the rendered PNG,
+    // not runtime overlay math. Auto-regenerating here means the user
+    // tweaks sliders, hits Save, and the visual result matches what they
+    // configured — no separate Regenerate step to forget. Runtime params
+    // (pattern, intensity, speed) skip the round-trip; they're applied
+    // by the scheduler from state.visuals on the next tick.
+    //
+    // regenerateGlow() handles the input-validation messages itself:
+    //   • rect mode + no draft → "Click Auto-detect first."
+    //   • brush mode + no strokes → "Paint at least one stroke…"
+    //   • brush mode + strokes  → synthesises a draft, then renders.
+    // So we don't need an upfront lightDraft check here — letting regen
+    // be the gatekeeper means brush-mode users can save in one click,
+    // which is exactly what removing the Regenerate button enables.
+    await regenerateGlow();
+    if (!lightDraft || !lightDraft.glowImagePath) return; // gated by regen
     const start = +lightStart.value;
     const dur = +lightDuration.value;
 
@@ -2836,7 +2946,11 @@ ${interactive ? `<script>
       feather: +lightFeather.value,
       pattern: lightPattern.value,
       intensity: +lightIntensity.value,
+      speed: lightSpeed ? +lightSpeed.value : 1,
     };
+    // glowVersion travels with the effect so the scheduler can
+    // cache-bust the overlay image after a regenerate.
+    const glowVersion = lightDraft.glowVersion || Date.now();
     let perKind;
     if (kind === 'colorTint') {
       perKind = {
@@ -2844,12 +2958,14 @@ ${interactive ? `<script>
         hue: +tintHue.value,
         satBoost: +tintSatBoost.value,
         tintImagePath: lightDraft.glowImagePath,
+        glowVersion,
       };
     } else if (kind === 'selectiveDesaturate') {
       perKind = {
         type: 'selectiveDesaturate',
         amount: +desatAmount.value,
         desatImagePath: lightDraft.glowImagePath,
+        glowVersion,
       };
     } else {
       perKind = {
@@ -2859,6 +2975,7 @@ ${interactive ? `<script>
         warmth: +lightWarmth.value,
         spill: +lightSpill.value,
         glowImagePath: lightDraft.glowImagePath,
+        glowVersion,
       };
     }
     const labelFor = (k, t) => {
@@ -2896,11 +3013,22 @@ ${interactive ? `<script>
         g.setAttribute('data-start', start);
         g.setAttribute('data-end', start + dur);
       }
-      // Force the light scheduler to pick up the new glow src on next tick.
-      // Only relevant for lightEffect (tint/desat preview path is different).
+      // Force the timeline overlay to pick up the new glow immediately
+      // -- the lightScheduler only re-ticks on play/seek/timeupdate, so
+      // if the user saves while paused (the common case after a brush
+      // edit) the overlay would otherwise keep the old <img>.src until
+      // the next playback event. Explicitly clear lastSrc and call the
+      // tick now so the overlay refreshes right away.
       if (existing.type === 'lightEffect' && typeof lightScheduler !== 'undefined') {
         const node = lightNodes && lightNodes.get(editingLightId);
         if (node) node.dataset.lastSrc = '';
+        if (player) lightScheduler.tick(player.currentTime);
+      }
+      // For tint/desat the simpleFxScheduler renders the preview;
+      // poke it too so background canvases refresh.
+      if ((existing.type === 'colorTint' || existing.type === 'selectiveDesaturate')
+          && typeof simpleFxScheduler !== 'undefined' && player) {
+        simpleFxScheduler.tick(player.currentTime);
       }
       markDirty();
       closeLightModal();
@@ -2918,6 +3046,17 @@ ${interactive ? `<script>
       ...perKind,
     };
     addLightToTimeline(v);
+    // Force schedulers to render the new effect immediately. Without
+    // this, the user has to play/seek before the overlay appears.
+    if (player) {
+      if (v.type === 'lightEffect' && typeof lightScheduler !== 'undefined') {
+        lightScheduler.tick(player.currentTime);
+      }
+      if ((v.type === 'colorTint' || v.type === 'selectiveDesaturate')
+          && typeof simpleFxScheduler !== 'undefined') {
+        simpleFxScheduler.tick(player.currentTime);
+      }
+    }
     closeLightModal();
     status.textContent = 'Added ' + labelFor(kind) + ' at ' + fmtTime(start) + ' (unsaved).';
     status.className = 'status';
@@ -3030,6 +3169,7 @@ ${interactive ? `<script>
         params: e.meta?.params || {},
         pattern: e.meta?.pattern || 'steady',
         intensity: e.meta?.intensity ?? 1.0,
+        speed: e.meta?.speed ?? 1,
       };
     }
     if (isLight) {
@@ -3046,6 +3186,7 @@ ${interactive ? `<script>
         spill: e.meta?.spill ?? 0.3,
         pattern: e.meta?.pattern || 'breathe',
         intensity: e.meta?.intensity ?? 1.0,
+        speed: e.meta?.speed ?? 1,
         glowImagePath: e.meta?.glowImagePath || '',
       };
     }
@@ -3733,29 +3874,34 @@ ${interactive ? `<script>
               spill: v.spill,
               pattern: v.pattern,
               intensity: v.intensity,
+              speed: v.speed ?? 1,
               glowImagePath: v.glowImagePath,
             };
           }
           if (v.type === 'vignette') {
-            return { ...base, pattern: v.pattern, intensity: v.intensity, radius: v.radius, darkness: v.darkness };
+            return { ...base, pattern: v.pattern, intensity: v.intensity, speed: v.speed ?? 1, radius: v.radius, darkness: v.darkness };
           }
           if (v.type === 'colorFlash') {
-            return { ...base, pattern: v.pattern, intensity: v.intensity, color: v.color };
+            return { ...base, pattern: v.pattern, intensity: v.intensity, speed: v.speed ?? 1, color: v.color };
           }
           if (v.type === 'screenShake') {
-            return { ...base, pattern: v.pattern, intensity: v.intensity, magnitude: v.magnitude, frequency: v.frequency };
+            return { ...base, pattern: v.pattern, intensity: v.intensity, speed: v.speed ?? 1, magnitude: v.magnitude, frequency: v.frequency };
           }
           if (v.type === 'rain' || v.type === 'snow' || v.type === 'fog') {
+            // Atmospherics' speed field controls particle motion (its own
+            // dedicated slider) — independent of the general pattern-speed
+            // field added for other effects. Keep using the atmospherics
+            // value here verbatim.
             return { ...base, pattern: v.pattern, intensity: v.intensity, density: v.density, speed: v.speed, color: v.color, assetPath: v.assetPath || '' };
           }
           if (v.type === 'colorTint') {
-            return { ...base, pattern: v.pattern, intensity: v.intensity, targetSceneIdx: v.targetSceneIdx, maskRect: v.maskRect, maskImagePath: v.maskImagePath || '', feather: v.feather, hue: v.hue, satBoost: v.satBoost, tintImagePath: v.tintImagePath };
+            return { ...base, pattern: v.pattern, intensity: v.intensity, speed: v.speed ?? 1, targetSceneIdx: v.targetSceneIdx, maskRect: v.maskRect, maskImagePath: v.maskImagePath || '', feather: v.feather, hue: v.hue, satBoost: v.satBoost, tintImagePath: v.tintImagePath };
           }
           if (v.type === 'selectiveDesaturate') {
-            return { ...base, pattern: v.pattern, intensity: v.intensity, targetSceneIdx: v.targetSceneIdx, maskRect: v.maskRect, maskImagePath: v.maskImagePath || '', feather: v.feather, amount: v.amount, desatImagePath: v.desatImagePath };
+            return { ...base, pattern: v.pattern, intensity: v.intensity, speed: v.speed ?? 1, targetSceneIdx: v.targetSceneIdx, maskRect: v.maskRect, maskImagePath: v.maskImagePath || '', feather: v.feather, amount: v.amount, desatImagePath: v.desatImagePath };
           }
           if (v.type === 'frei0r') {
-            return { ...base, pattern: v.pattern, intensity: v.intensity, plugin: v.plugin, params: v.params || {} };
+            return { ...base, pattern: v.pattern, intensity: v.intensity, speed: v.speed ?? 1, plugin: v.plugin, params: v.params || {} };
           }
           return {
             ...base,
@@ -3794,6 +3940,29 @@ ${interactive ? `<script>
     }
   });
 
+  // ───────────── Auto-save every 5 minutes ─────────────
+  // Cheapest possible wiring: poll state.dirty on an interval, click
+  // the existing save button when there's something to save. Reuses
+  // all the validation/PATCH logic above without a refactor. We skip
+  // ticks while the tab is hidden (Page Visibility API) so a backgrounded
+  // tab doesn't burn server PATCHes for no good reason.
+  setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    if (!state.dirty) return;
+    if (saveBtn.disabled) return; // a save is already in flight
+    const now = new Date();
+    const stamp = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+    saveBtn.click();
+    // The click handler overwrites status on success; we briefly stamp
+    // "auto-saved" alongside so the user can see it's running. Done
+    // after a tick so we don't clobber the in-flight "Saving…" message.
+    setTimeout(() => {
+      if (!state.dirty && status.classList.contains('ok')) {
+        status.textContent = 'Auto-saved at ' + stamp + '.';
+      }
+    }, 2000);
+  }, 5 * 60 * 1000);
+
   applyBtn.addEventListener('click', async () => {
     if (state.dirty) {
       if (!confirm('You have unsaved changes. Apply will re-mix the saved sfx list (not your unsaved edits). Continue?')) return;
@@ -3813,6 +3982,619 @@ ${interactive ? `<script>
       applyBtn.disabled = false;
     }
   });
+
+  // ───────────── Compile with effects ─────────────
+  // Triggers the FULL recompile (compileStoryFinal) so all visual
+  // effects -- light flickers, color tints, vignettes, frei0r, etc.
+  // -- get baked into the final mp4. This is the button to press
+  // when you're done polishing and ready to upload. Same endpoint
+  // the Compile stage's "Re-compile now" button uses, just exposed
+  // here so you don't have to navigate away. Takes minutes (live
+  // progress is reported on the Compile stage's progress bar; the
+  // status here just confirms the kickoff).
+  // ───────────── Preview with effects (fast 720p) ─────────────
+  // Renders <id>-preview.mp4 with ALL polish effects on. Background job;
+  // we poll workflow.progress and pop a modal with the preview video
+  // when it's ready. Separate file from the production compile, so
+  // running this never touches the upload-ready mp4.
+  const previewEffectsBtn = document.getElementById('preview-effects-btn');
+  const previewProgressPanel = document.getElementById('preview-progress');
+  const previewProgressText = document.getElementById('preview-progress-text');
+  const previewProgressPct = document.getElementById('preview-progress-pct');
+  const previewProgressFill = document.getElementById('preview-progress-fill');
+  const previewSceneDots = document.getElementById('preview-scene-dots');
+
+  // Update progress panel: bar fill, label, percent, per-scene dots.
+  // The per-scene "N / M rendered" message from the server is parsed
+  // so we can mark dots as done. Active dot blinks during the
+  // "rendering N scenes" stage.
+  function updatePreviewProgress(label, percent, totalScenes) {
+    if (!previewProgressPanel) return;
+    previewProgressPanel.style.display = '';
+    previewProgressText.textContent = label || '';
+    const pct = Math.max(0, Math.min(100, percent || 0));
+    previewProgressPct.textContent = pct + '%';
+    previewProgressFill.style.width = pct + '%';
+    // Build the dots row if we know the scene count and it differs.
+    if (totalScenes && previewSceneDots.childElementCount !== totalScenes) {
+      previewSceneDots.innerHTML = '';
+      for (let i = 0; i < totalScenes; i++) {
+        const d = document.createElement('div');
+        d.className = 'dot';
+        previewSceneDots.appendChild(d);
+      }
+    }
+    // Parse "Preview: scene N / M rendered" to update dot states.
+    const m = (label || '').match(/scene\\s+(\\d+)\\s*\\/\\s*(\\d+)/i);
+    if (m) {
+      const done = parseInt(m[1], 10);
+      const total = parseInt(m[2], 10);
+      if (previewSceneDots.childElementCount !== total) {
+        previewSceneDots.innerHTML = '';
+        for (let i = 0; i < total; i++) {
+          const d = document.createElement('div');
+          d.className = 'dot';
+          previewSceneDots.appendChild(d);
+        }
+      }
+      [...previewSceneDots.children].forEach((dot, i) => {
+        dot.classList.toggle('done', i < done);
+        dot.classList.toggle('active', i === done);
+      });
+    }
+  }
+  function hidePreviewProgress() {
+    if (previewProgressPanel) previewProgressPanel.style.display = 'none';
+  }
+
+  if (previewEffectsBtn) {
+    previewEffectsBtn.addEventListener('click', async () => {
+      if (state.dirty) {
+        if (!confirm('You have unsaved changes -- save them first so they show up in the preview?')) return;
+        saveBtn.click();
+        return;
+      }
+      // Read the "first scene only" toggle. When checked, the server
+      // slices clipsWithPaths to [0] and filters visualEffects to those
+      // whose window overlaps scene 0 -- 10x faster, perfect for tweak-
+      // and-iterate loops.
+      const firstSceneToggle = document.getElementById('preview-first-scene-toggle');
+      const firstSceneOnly = !!(firstSceneToggle && firstSceneToggle.checked);
+      previewEffectsBtn.disabled = true;
+      status.textContent = firstSceneOnly
+        ? 'Starting preview render (first scene only)…'
+        : 'Starting preview render…';
+      status.className = 'status';
+      updatePreviewProgress(status.textContent, 0);
+      try {
+        const r = await fetch(\`/api/workflows/${log.workflowId}/preview\`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(firstSceneOnly ? { sceneLimit: 1 } : {}),
+        });
+        if (!r.ok) throw new Error(\`HTTP \${r.status}: \${await r.text()}\`);
+        status.textContent = firstSceneOnly
+          ? 'Preview rendering scene 1 only…'
+          : 'Preview rendering at 480p with all effects…';
+        status.className = 'status ok';
+        const t0 = Date.now();
+        const poll = async () => {
+          try {
+            const wr = await fetch(\`/api/workflows/${log.workflowId}\`);
+            if (!wr.ok) throw new Error('HTTP ' + wr.status);
+            const w = await wr.json();
+            if (w.progress && w.progress.label) {
+              updatePreviewProgress(w.progress.label, w.progress.percent);
+            }
+            const labelLower = (w.progress && w.progress.label || '').toLowerCase();
+            const failed = labelLower.startsWith('preview failed');
+            const done = labelLower === 'preview ready' || (w.progress && w.progress.percent >= 100 && labelLower.includes('ready'));
+            if (failed) {
+              status.textContent = w.progress.label;
+              status.className = 'status err';
+              hidePreviewProgress();
+              previewEffectsBtn.disabled = false;
+              return;
+            }
+            if (done) {
+              const ur = await fetch(\`/api/workflows/${log.workflowId}/preview/url\`);
+              if (!ur.ok) throw new Error('preview URL not ready');
+              const { url } = await ur.json();
+              showPreviewModal(url);
+              status.textContent = 'Preview ready -- opened in modal. Production mp4 unchanged.';
+              status.className = 'status ok';
+              // Brief delay so user sees 100% before the bar fades out.
+              setTimeout(hidePreviewProgress, 1500);
+              previewEffectsBtn.disabled = false;
+              return;
+            }
+            // No client-side timeout -- the server's preview lock prevents
+            // runaway double-runs and the first-time cache build can
+            // legitimately take many minutes on slow hardware. The user
+            // can refresh the page if they want to bail out.
+            setTimeout(poll, 1000);
+          } catch (err) {
+            status.textContent = 'Preview poll error: ' + err.message;
+            status.className = 'status err';
+            hidePreviewProgress();
+            previewEffectsBtn.disabled = false;
+          }
+        };
+        setTimeout(poll, 800);
+      } catch (err) {
+        status.textContent = \`Preview failed to start: \${err.message}\`;
+        status.className = 'status err';
+        hidePreviewProgress();
+        previewEffectsBtn.disabled = false;
+      }
+    });
+  }
+
+  // Pop a modal with the preview video. Simple inline DOM rather than a
+  // ───────────── Live-record preview (MediaRecorder) ─────────────
+  // Plays the video at 1x realtime and records what the BROWSER paints:
+  // video frame + light overlays + simple-fx overlays + text overlays,
+  // plus audio (video element's narration+music track). MediaRecorder
+  // produces a WebM blob we POST to the server, which saves it next to
+  // the production mp4 and surfaces it via the existing preview modal.
+  //
+  // Wall time = video duration (browser can't play faster than 1x while
+  // recording faithfully). Trade-off: no ffmpeg filter work at all.
+  // This is the right tool when the live polishing player already shows
+  // what you want -- you're literally recording the screen.
+  //
+  // Audio limitations: we capture video.captureStream() which includes
+  // the muxed narration + music from the compiled mp4. SFX played by
+  // the live SFX scheduler (separate <audio> elements) are NOT yet
+  // mixed in here -- v2.
+  const recordPreviewBtn = document.getElementById('record-preview-btn');
+  if (recordPreviewBtn) {
+    recordPreviewBtn.addEventListener('click', async () => {
+      const player = document.getElementById('player');
+      if (!player) {
+        status.textContent = 'No video player on the page to record.';
+        status.className = 'status err';
+        return;
+      }
+      if (!window.MediaRecorder || !player.captureStream) {
+        status.textContent = 'Your browser does not support MediaRecorder + captureStream.';
+        status.className = 'status err';
+        return;
+      }
+      // Honour the existing "First scene only" toggle. When checked,
+      // we cut the recording at the end of scene 1 so the user can
+      // iterate without paying the full video duration each time.
+      const firstSceneToggleEl = document.getElementById('preview-first-scene-toggle');
+      const firstSceneOnly = !!(firstSceneToggleEl && firstSceneToggleEl.checked);
+      // Full-quality toggle: bumps MediaRecorder bitrates + tells the
+      // server-side convert to use CRF 20 instead of 24.
+      const fullQualityToggleEl = document.getElementById('preview-full-quality-toggle');
+      const fullQuality = !!(fullQualityToggleEl && fullQualityToggleEl.checked);
+      const fullDur = isFinite(player.duration) ? player.duration : 0;
+      // Scene 1's end = the second entry in SCENE_BOUNDARIES (the first
+      // is t=0). Fall back to full duration if we don't have boundaries.
+      const scene1End = firstSceneOnly && SCENE_BOUNDARIES.length >= 2
+        ? SCENE_BOUNDARIES[1]
+        : fullDur;
+      const stopAt = firstSceneOnly ? scene1End : fullDur;
+      const mins = Math.floor(stopAt / 60);
+      const secs = Math.round(stopAt % 60);
+      const durStr = mins > 0 ? \`\${mins}m \${secs}s\` : \`\${secs}s\`;
+      if (!confirm(
+        (firstSceneOnly ? 'Record live preview (scene 1 only)?\\n\\n' : 'Record live preview?\\n\\n') +
+        'The video will play from the start at 1× realtime (' + durStr + ').\\n' +
+        'Keep this tab focused -- background tabs throttle.\\n' +
+        'Light + vignette overlays + SFX + atmospherics will be captured.'
+      )) return;
+      recordPreviewBtn.disabled = true;
+      status.textContent = 'Setting up recording…';
+      status.className = 'status';
+      updatePreviewProgress('Setting up MediaRecorder…', 0);
+
+      // Hoisted so the catch handler can clean it up if setup throws
+      // after the interval has been started.
+      let audioScanTimer = null;
+      try {
+        // Canvas always at 1440p ("2K"). Width preserves the source's
+        // aspect ratio (rounded to even for h264 compatibility). If the
+        // source mp4 is below 1440p the canvas upscales; above 1440p it
+        // downscales. Single fixed resolution keeps the recording UX
+        // simple — for true 4K detail recompile with STORY_LONG_FORM_RES=4k.
+        const srcW = player.videoWidth || 1280;
+        const srcH = player.videoHeight || 720;
+        const srcAspect = srcW / srcH;
+        const H = 1440;
+        const W = Math.round(1440 * srcAspect / 2) * 2;
+        const canvas = document.createElement('canvas');
+        canvas.width = W; canvas.height = H;
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+
+        // ── Audio: mix video + SFX scheduler + atmospheric loops ──
+        //
+        // Two-source strategy:
+        //
+        //   <video> player ──captureStream()──> audio track ─┐
+        //                                                    ├─> recorder
+        //   <audio> sfx-N    ─┐                              │
+        //   <atm-video> rain  ├─Web Audio─> MediaStreamDest ─┘
+        //   ...               ┘                ↓
+        //                                   audioCtx.destination ─> speakers
+        //
+        // Why split it:
+        //   • createMediaElementSource() permanently binds an element to
+        //     the AudioContext that wrapped it. The previous version created
+        //     a fresh AudioContext per recording and wrapped the player —
+        //     so the second click silently failed (InvalidStateError swallowed
+        //     by the catch) and the recording came out silent. captureStream()
+        //     pulls audio off the player without touching its routing, so the
+        //     user keeps hearing it normally AND the recorder gets a live
+        //     audio track every time.
+        //   • SFX/atmospheric elements are spawned fresh per scheduler tick
+        //     so they don't hit the re-wrap problem; Web Audio is still the
+        //     right tool there because we need to mix many of them.
+        //
+        // We surface (not swallow) any wrap error so future regressions show
+        // up in the console instead of silent-recording mystery.
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const audioDest = audioCtx.createMediaStreamDestination();
+        const wrapped = new WeakSet();
+        function wireMediaElement(el) {
+          if (!el || el === player || wrapped.has(el)) return;
+          try {
+            const src = audioCtx.createMediaElementSource(el);
+            src.connect(audioDest);
+            src.connect(audioCtx.destination);
+            wrapped.add(el);
+          } catch (err) {
+            console.warn('[record] could not wire audio for', el, err && err.message);
+            wrapped.add(el); // don't retry every 250 ms
+          }
+        }
+        // Pull the player's audio via captureStream — never touch its
+        // Web Audio routing. Wire everything else (SFX, atmospherics) via
+        // MediaElementAudioSource into the same destination.
+        let playerAudioTracks = [];
+        try {
+          const ps = player.captureStream ? player.captureStream() : null;
+          if (ps) playerAudioTracks = ps.getAudioTracks();
+        } catch (err) {
+          console.warn('[record] player.captureStream() failed:', err.message);
+        }
+        document.querySelectorAll('audio, video').forEach((el) => wireMediaElement(el));
+        // SFX scheduler creates <audio> elements lazily as SFX trigger
+        // during playback. Re-scan every 250 ms while recording so we
+        // catch them just before they actually emit sound.
+        audioScanTimer = setInterval(() => {
+          document.querySelectorAll('audio, video').forEach((el) => wireMediaElement(el));
+        }, 250);
+
+        // Canvas video stream at 30 fps (matches typical playback rate).
+        const canvasStream = canvas.captureStream(30);
+
+        const combined = new MediaStream([
+          ...canvasStream.getVideoTracks(),
+          ...playerAudioTracks,
+          ...audioDest.stream.getAudioTracks(),
+        ]);
+
+        // Codec preference: VP9 + Opus where supported (Chrome / Edge),
+        // fall back to VP8 + Opus (Safari may want a different mime).
+        let mimeType = 'video/webm;codecs=vp9,opus';
+        if (!MediaRecorder.isTypeSupported(mimeType)) {
+          mimeType = 'video/webm;codecs=vp8,opus';
+        }
+        if (!MediaRecorder.isTypeSupported(mimeType)) {
+          mimeType = 'video/webm';
+        }
+        // Bitrates: draft 4 Mbps / 160 kbps, full quality 12 Mbps / 320
+        // kbps. Full mode produces a much larger WebM (and a heavier
+        // re-encode pass) but the final mp4 looks nearly identical to
+        // the source compiled video, which is what "full quality"
+        // means for this workflow.
+        // Bitrate tuned for 1440p: 12 Mbps "full" / 4 Mbps "draft" both
+        // sit at or above YouTube's recommended floors for 2K H.264.
+        const recorder = new MediaRecorder(combined, {
+          mimeType,
+          videoBitsPerSecond: fullQuality ? 12_000_000 : 4_000_000,
+          audioBitsPerSecond: fullQuality ? 320_000 : 160_000,
+        });
+        const chunks = [];
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) chunks.push(e.data);
+        };
+        const stopPromise = new Promise((resolve, reject) => {
+          recorder.onstop = () => resolve();
+          recorder.onerror = (e) => reject(new Error('MediaRecorder error: ' + (e.error?.message || 'unknown')));
+        });
+
+        // Chrome's autoplay policy keeps AudioContext suspended until
+        // a user gesture. We're in a click handler so resume() works.
+        if (audioCtx.state === 'suspended') {
+          try { await audioCtx.resume(); } catch {}
+        }
+
+        // Reset and start playback.
+        player.currentTime = 0;
+        await new Promise((r) => {
+          const onSeeked = () => { player.removeEventListener('seeked', onSeeked); r(); };
+          player.addEventListener('seeked', onSeeked);
+        });
+        recorder.start(1000); // emit chunks every 1s for memory safety
+        const t0 = Date.now();
+        let rafId = null;
+
+        // Draw loop: copy video + overlays to canvas. Sync to the
+        // existing schedulers by reading their DOM state each frame
+        // -- they already update opacity / transform per playback tick.
+        function draw() {
+          // Read the screen-shake transform applied to the video element
+          // (simpleFxScheduler writes "translate(Xpx, Ypx)" each tick).
+          // Apply the same offset to the canvas's drawImage so the shake
+          // ends up in the recording. Black bars on the edges where the
+          // video was translated out of view -- matches what the user
+          // sees on screen.
+          let shakeX = 0, shakeY = 0;
+          const tr = player.style.transform || '';
+          const m = tr.match(/translate\\(\\s*(-?\\d+(?:\\.\\d+)?)px\\s*,\\s*(-?\\d+(?:\\.\\d+)?)px/);
+          if (m) {
+            // CSS transform is in display px; player video is at video px.
+            // Scale by the natural-to-displayed ratio so the offset
+            // matches what the user perceives.
+            const rect = player.getBoundingClientRect();
+            const scaleX = rect.width > 0 ? W / rect.width : 1;
+            const scaleY = rect.height > 0 ? H / rect.height : 1;
+            shakeX = parseFloat(m[1]) * scaleX;
+            shakeY = parseFloat(m[2]) * scaleY;
+          }
+          // Clear to black so untouched edges from the shake show as
+          // letterbox instead of garbage from the previous frame.
+          ctx.fillStyle = '#000';
+          ctx.fillRect(0, 0, W, H);
+          ctx.drawImage(player, shakeX, shakeY, W, H);
+
+          // Light overlays: <img class="light-overlay-glow"> children,
+          // each with style.opacity reflecting the current pattern.
+          // mix-blend-mode is 'screen' on the page — Canvas2D supports
+          // 'screen' directly as a globalCompositeOperation. We previously
+          // used 'lighter' (additive) which is NOT the same: additive
+          // clamps the sum at 255, blowing bright highlights to pure white;
+          // screen mathematically rolls off and preserves color tint.
+          // The recording was visibly hotter than the live preview as a
+          // result. 'screen' matches the DOM blend exactly.
+          const lightImgs = document.querySelectorAll('.light-overlay-glow');
+          lightImgs.forEach((img) => {
+            const op = parseFloat(img.style.opacity || '0');
+            if (op > 0.01 && img.complete && img.naturalWidth > 0) {
+              ctx.save();
+              ctx.globalCompositeOperation = 'screen';
+              ctx.globalAlpha = Math.min(1, op);
+              ctx.drawImage(img, 0, 0, W, H);
+              ctx.restore();
+            }
+          });
+
+          // Simple-fx overlays: vignette gradient div, color flash div,
+          // tint overlay div, AND atmospheric <video> loops (rain/snow/
+          // fog). Each is checked individually because the rendering
+          // strategy differs by content type.
+          const simpleFxNodes = document.querySelectorAll('.simplefx-overlay');
+          simpleFxNodes.forEach((node) => {
+            const cs = getComputedStyle(node);
+            const op = parseFloat(cs.opacity || '0');
+            if (op < 0.01) return;
+            ctx.save();
+            ctx.globalAlpha = Math.min(1, op);
+            // Atmospheric loop: <video> child playing rain/snow/fog
+            // footage with mix-blend-mode: screen on the page. Canvas2D's
+            // 'screen' composite mirrors that exactly; 'lighter' (additive)
+            // would blow particle highlights to white.
+            const atmVideo = node.querySelector('video');
+            if (atmVideo && atmVideo.readyState >= 2 && !atmVideo.paused) {
+              ctx.globalCompositeOperation = 'screen';
+              ctx.drawImage(atmVideo, 0, 0, W, H);
+              ctx.restore();
+              return;
+            }
+            const bg = cs.background || '';
+            if (bg.includes('radial-gradient')) {
+              // Vignette: dark radial gradient around edges.
+              const grad = ctx.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.25, W / 2, H / 2, Math.max(W, H) * 0.7);
+              grad.addColorStop(0, 'rgba(0,0,0,0)');
+              grad.addColorStop(1, 'rgba(0,0,0,0.85)');
+              ctx.fillStyle = grad;
+              ctx.fillRect(0, 0, W, H);
+            } else {
+              // Color flash / tint: parse first rgb / hex from the bg
+              // string and draw a flat overlay.
+              const m = bg.match(/rgba?\\(([^)]+)\\)|#[0-9a-fA-F]{6}/);
+              if (m) {
+                ctx.fillStyle = m[0];
+                ctx.fillRect(0, 0, W, H);
+              }
+            }
+            ctx.restore();
+          });
+
+          // Text overlays: any .vfx-overlay-text child.
+          //
+          // fontSize from computed style is in DISPLAY pixels — what the
+          // browser is actually painting. The canvas is at recording
+          // resolution (e.g. 3840px wide) while the player on screen
+          // may be much smaller (e.g. 800px). Painting display-pixel text
+          // onto a 4K canvas would make the text look tiny in the
+          // recording. Scale by canvas-width / display-width so a "32px"
+          // overlay on a 800px player renders at the visually-equivalent
+          // ~154px on a 3840px canvas.
+          const playerRect = player.getBoundingClientRect();
+          const fontScale = playerRect.width > 0 ? W / playerRect.width : 1;
+          const textNodes = document.querySelectorAll('.vfx-overlay-text');
+          textNodes.forEach((node) => {
+            const cs = getComputedStyle(node);
+            const text = node.textContent || '';
+            if (!text.trim()) return;
+            const displayFontSize = parseInt(cs.fontSize, 10) || 48;
+            const fontSize = Math.round(displayFontSize * fontScale);
+            const fontWeight = cs.fontWeight || 'normal';
+            const color = cs.color || '#fff';
+            ctx.save();
+            ctx.font = \`\${fontWeight} \${fontSize}px ui-sans-serif, system-ui\`;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillStyle = color;
+            ctx.strokeStyle = 'rgba(0,0,0,0.9)';
+            ctx.lineWidth = Math.max(2, Math.round(4 * fontScale));
+            const left = parseFloat(node.style.left || '50%') / 100;
+            const top = parseFloat(node.style.top || '75%') / 100;
+            const x = W * left;
+            const y = H * top;
+            ctx.strokeText(text, x, y);
+            ctx.fillText(text, x, y);
+            ctx.restore();
+          });
+
+          // Stop conditions: video ended naturally OR we've passed the
+          // first-scene cutoff (when that toggle is on). Either way we
+          // pause the player, fire recorder.stop(), and the stopPromise
+          // below resolves.
+          const reachedCutoff = player.currentTime >= stopAt - 0.05;
+          if (player.ended || reachedCutoff) {
+            try { player.pause(); } catch {}
+            recorder.stop();
+            return;
+          }
+          if (!player.paused) {
+            // Surface progress.
+            if (stopAt > 0) {
+              const pct = Math.min(99, Math.round((player.currentTime / stopAt) * 99));
+              const labelPrefix = firstSceneOnly ? 'Recording scene 1' : 'Recording';
+              updatePreviewProgress(labelPrefix + ' · ' + Math.round(player.currentTime) + 's / ' + Math.round(stopAt) + 's', pct);
+            }
+            rafId = requestAnimationFrame(draw);
+          } else {
+            // Paused (user paused?). Keep drawing static frame.
+            rafId = requestAnimationFrame(draw);
+          }
+        }
+
+        await player.play();
+        draw();
+
+        await stopPromise;
+        if (rafId) cancelAnimationFrame(rafId);
+        clearInterval(audioScanTimer);
+
+        updatePreviewProgress('Uploading + converting to mp4…', 99);
+        const blob = new Blob(chunks, { type: mimeType });
+        const fd = new FormData();
+        fd.append('file', blob, 'preview-recorded.webm');
+        // Carry the quality flag as a multipart field; the server reads
+        // it to decide the CRF for the WebM → mp4 conversion.
+        fd.append('quality', fullQuality ? 'full' : 'draft');
+        const ur = await fetch(\`/api/workflows/${log.workflowId}/preview/record\`, {
+          method: 'POST',
+          body: fd,
+        });
+        if (!ur.ok) throw new Error('Upload failed: HTTP ' + ur.status);
+        const j = await ur.json();
+        showPreviewModal(j.url);
+        status.textContent = \`Recorded in \${Math.round((Date.now() - t0) / 1000)}s · saved as \${j.url.split('/').pop().split('?')[0]}\`;
+        status.className = 'status ok';
+        updatePreviewProgress('Preview ready', 100);
+        setTimeout(hidePreviewProgress, 1500);
+      } catch (err) {
+        status.textContent = 'Record failed: ' + err.message;
+        status.className = 'status err';
+        hidePreviewProgress();
+      } finally {
+        if (audioScanTimer) clearInterval(audioScanTimer);
+        recordPreviewBtn.disabled = false;
+      }
+    });
+  }
+
+  // dedicated modal element so we don't bloat the page for users who
+  // never click Preview.
+  function showPreviewModal(url) {
+    let m = document.getElementById('preview-modal');
+    if (!m) {
+      m = document.createElement('div');
+      m.id = 'preview-modal';
+      m.className = 'modal';
+      m.innerHTML =
+        '<div class="modal-card" style="max-width:900px">' +
+          '<header>' +
+            '<b>Preview</b>' +
+            '<span class="hint">If this is the final version, click "Use as upload target" to make it the file the Upload stage publishes.</span>' +
+            '<button id="preview-modal-close" class="close" aria-label="Close">×</button>' +
+          '</header>' +
+          '<video id="preview-modal-video" controls autoplay style="width:100%;background:#000;border-radius:6px"></video>' +
+          '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px">' +
+            '<button id="preview-modal-promote" class="btn primary">⬆ Use as upload target</button>' +
+            '<a id="preview-modal-download" class="btn" download style="text-decoration:none;display:inline-flex;align-items:center;padding:8px 14px">⬇ Download mp4</a>' +
+          '</div>' +
+          '<div id="preview-modal-promote-status" style="font-size:11px;color:#94a3b8;margin-top:6px;min-height:14px"></div>' +
+        '</div>';
+      document.body.appendChild(m);
+      m.querySelector('#preview-modal-close').addEventListener('click', () => m.classList.add('hidden'));
+      const promoteBtn = m.querySelector('#preview-modal-promote');
+      const promoteStatus = m.querySelector('#preview-modal-promote-status');
+      promoteBtn.addEventListener('click', async () => {
+        promoteBtn.disabled = true;
+        promoteStatus.textContent = 'Setting as upload target…';
+        promoteStatus.style.color = '#94a3b8';
+        try {
+          const r = await fetch(\`/api/workflows/${log.workflowId}/preview/promote-to-output\`, { method: 'POST' });
+          if (!r.ok) throw new Error('HTTP ' + r.status + ': ' + await r.text());
+          promoteStatus.textContent = '✓ Set as upload target. Open the Upload stage to publish it.';
+          promoteStatus.style.color = '#4ade80';
+        } catch (err) {
+          promoteStatus.textContent = 'Promote failed: ' + err.message;
+          promoteStatus.style.color = '#f87171';
+          promoteBtn.disabled = false;
+        }
+      });
+      m.addEventListener('click', (e) => { if (e.target === m) m.classList.add('hidden'); });
+    }
+    m.querySelector('#preview-modal-video').src = url;
+    const dl = m.querySelector('#preview-modal-download');
+    if (dl) dl.href = url;
+    // Reset promote button + status for this open.
+    const promoteBtn = m.querySelector('#preview-modal-promote');
+    const promoteStatus = m.querySelector('#preview-modal-promote-status');
+    if (promoteBtn) promoteBtn.disabled = false;
+    if (promoteStatus) promoteStatus.textContent = '';
+    m.classList.remove('hidden');
+  }
+
+  const compileEffectsBtn = document.getElementById('compile-effects-btn');
+  if (compileEffectsBtn) {
+    compileEffectsBtn.addEventListener('click', async () => {
+      if (state.dirty) {
+        if (!confirm('You have unsaved changes that need to be saved before compiling. Save them first?')) return;
+        // Trigger save by clicking the save button; bail and let the user
+        // re-click Compile after save completes.
+        saveBtn.click();
+        return;
+      }
+      if (!confirm('Compile a new final mp4 with ALL visual effects + SFX + music baked in?\\n\\nTakes a few minutes. Watch the Compile stage for live progress.')) return;
+      compileEffectsBtn.disabled = true;
+      status.textContent = 'Kicking off full compile (visual effects baked in)…';
+      status.className = 'status';
+      try {
+        const r = await fetch(\`/api/workflows/${log.workflowId}/rerender\`, { method: 'POST' });
+        if (!r.ok) throw new Error(\`HTTP \${r.status}: \${await r.text()}\`);
+        status.textContent = 'Compile started. Open the Compile stage to watch progress, then come back when it finishes to see the burned-in effects.';
+        status.className = 'status ok';
+      } catch (err) {
+        status.textContent = \`Compile failed to start: \${err.message}\`;
+        status.className = 'status err';
+      } finally {
+        compileEffectsBtn.disabled = false;
+      }
+    });
+  }
 
   // ───────────── AI VFX suggest ─────────────
   // Calls /suggest-vfx, gets back a list of effects shaped like
@@ -3868,6 +4650,31 @@ ${interactive ? `<script>
         status.textContent = \`AI suggest failed: \${err.message}\`;
         status.className = 'status err';
         suggestVfxBtn.disabled = false;
+      }
+    });
+  }
+
+  // ───────────── Reveal mp4 in Finder ─────────────
+  // Opens Finder with the compiled mp4 selected, so the user can drag
+  // it into CapCut / DaVinci Resolve / etc to polish in a real editor.
+  // Useful when the polish step's effects aren't enough or recompiles
+  // are too slow for tight iteration loops.
+  const revealMp4Btn = document.getElementById('reveal-mp4-btn');
+  if (revealMp4Btn) {
+    revealMp4Btn.addEventListener('click', async () => {
+      revealMp4Btn.disabled = true;
+      status.textContent = 'Opening Finder…';
+      status.className = 'status';
+      try {
+        const r = await fetch(\`/api/workflows/${log.workflowId}/reveal-mp4\`, { method: 'POST' });
+        if (!r.ok) throw new Error(\`HTTP \${r.status}: \${await r.text()}\`);
+        status.textContent = 'Revealed in Finder. Drag the mp4 onto CapCut/Resolve.';
+        status.className = 'status ok';
+      } catch (err) {
+        status.textContent = \`Reveal failed: \${err.message}\`;
+        status.className = 'status err';
+      } finally {
+        revealMp4Btn.disabled = false;
       }
     });
   }
@@ -3971,6 +4778,8 @@ ${interactive ? `<script>
   const simplePattern = document.getElementById('simple-effect-pattern');
   const simpleIntensity = document.getElementById('simple-effect-intensity');
   const simpleIntensityRo = document.getElementById('simple-effect-intensity-ro');
+  const simpleSpeed = document.getElementById('simple-effect-speed');
+  const simpleSpeedRo = document.getElementById('simple-effect-speed-ro');
   const simpleExtras = document.getElementById('simple-effect-extras');
   const simpleAdd = document.getElementById('simple-effect-add');
   const simpleDelete = document.getElementById('simple-effect-delete');
@@ -3981,6 +4790,11 @@ ${interactive ? `<script>
   simpleIntensity.addEventListener('input', () => {
     simpleIntensityRo.textContent = (+simpleIntensity.value).toFixed(2);
   });
+  if (simpleSpeed) {
+    simpleSpeed.addEventListener('input', () => {
+      simpleSpeedRo.textContent = (+simpleSpeed.value).toFixed(1) + '×';
+    });
+  }
 
   // Shared HTML factory for the rain/snow/fog extras row.
   // - Asset selector (populated from /api/atmospherics?effectType=…)
@@ -4093,6 +4907,16 @@ ${interactive ? `<script>
     simplePattern.value = defaults.pattern || 'breathe';
     simpleIntensity.value = defaults.intensity ?? 1;
     simpleIntensityRo.textContent = (+simpleIntensity.value).toFixed(2);
+    // Hide the general Speed slider for atmospherics — they already have a
+    // dedicated particle-motion Speed slider in their extras row, and two
+    // controls labelled "Speed" in the same modal is just confusing.
+    if (simpleSpeed) {
+      const speedLabel = simpleSpeed.closest('label');
+      const isAtm = kind === 'rain' || kind === 'snow' || kind === 'fog';
+      if (speedLabel) speedLabel.style.display = isAtm ? 'none' : '';
+      simpleSpeed.value = defaults.speed ?? 1;
+      simpleSpeedRo.textContent = (+simpleSpeed.value).toFixed(1) + '×';
+    }
     simpleExtras.innerHTML = defaults.extras || '';
     simpleStatus.textContent = '';
     // Wire readouts for any frei0r sliders we just injected.
@@ -4144,6 +4968,7 @@ ${interactive ? `<script>
     const start = +simpleStart.value;
     const dur = +simpleDuration.value;
     const intensity = +simpleIntensity.value;
+    const speed = simpleSpeed ? +simpleSpeed.value : 1;
     const pattern = simplePattern.value;
     // Auto-pick a non-colliding layer on the Visuals track — same greedy
     // packing the SFX/text/light handlers use. Without this every effect
@@ -4155,6 +4980,7 @@ ${interactive ? `<script>
       durationSec: dur,
       pattern,
       intensity,
+      speed,
       layer,
     };
     // Build the patch with the type-specific extras.
@@ -4188,7 +5014,7 @@ ${interactive ? `<script>
       // EDIT — mutate in place + update SVG block.
       const existing = state.visuals.find(x => x.id === editingSimpleEffectId);
       if (existing) {
-        Object.assign(existing, { atSeconds: start, durationSec: dur, pattern, intensity, ...extras });
+        Object.assign(existing, { atSeconds: start, durationSec: dur, pattern, intensity, speed, ...extras });
         updateEventVisuals(editingSimpleEffectId);
         markDirty();
         status.textContent = 'Updated ' + effectDisplayName(existing.type) + ' (unsaved).';
@@ -4400,6 +5226,13 @@ ${interactive ? `<script>
     simplePattern.value = v.pattern || defaults.pattern || 'breathe';
     simpleIntensity.value = (+v.intensity ?? 1);
     simpleIntensityRo.textContent = (+simpleIntensity.value).toFixed(2);
+    if (simpleSpeed) {
+      const speedLabel = simpleSpeed.closest('label');
+      const isAtm = v.type === 'rain' || v.type === 'snow' || v.type === 'fog';
+      if (speedLabel) speedLabel.style.display = isAtm ? 'none' : '';
+      simpleSpeed.value = v.speed ?? 1;
+      simpleSpeedRo.textContent = (+simpleSpeed.value).toFixed(1) + '×';
+    }
     simpleExtras.innerHTML = defaults.extras || '';
     // Wire dynamic readouts (same logic as openSimpleEffectModal).
     const wireRo = (sliderId, roId, fmt = (v) => v) => {

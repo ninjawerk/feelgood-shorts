@@ -255,11 +255,15 @@ export default function MusicStage({ workflow: w, onBack, onChange, onNavigate }
     e.target.value = '';
   };
 
+  // Fast path: re-mix audio (SFX + music + curve) over the existing
+  // silent-with-VFX baseline. Runs in ~10-30s vs the 5-15min full
+  // recompile. For visual-effect changes the user still uses the
+  // Compile stage's Re-compile button.
   const onApply = async () => {
     setBusy(true);
     setError(null);
     try {
-      await api.rerenderWorkflow(w.id);
+      await api.applySfx(w.id);
       await onChange();
     } catch (err) {
       setError(err.message);
@@ -434,10 +438,10 @@ export default function MusicStage({ workflow: w, onBack, onChange, onNavigate }
             title={
               !musicPath
                 ? 'Pick a track first'
-                : 'Re-renders the final mp4 with this music + curve applied'
+                : 'Re-mixes the audio (SFX + music + curve) over the existing video — ~10-30s, no full recompile. For visual-effect changes, use the Compile stage instead.'
             }
           >
-            {isRendering ? 'Applying…' : '🎵 Apply music to video'}
+            {busy || isRendering ? 'Re-mixing audio…' : '🎵 Apply music (fast re-mix)'}
           </button>
           <button
             className="secondary"

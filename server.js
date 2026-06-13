@@ -103,6 +103,7 @@ import {
   swapClip,
   reorderClips,
   rerenderWorkflow,
+  renderPolishPreview,
   retryWorkflow,
   applySoundEffects,
   recoverOrphanedWorkflows,
@@ -119,6 +120,7 @@ import {
   rerenderSceneClipsOnly,
   regenerateStoryAssets,
   rebuildStoryPrompts,
+  purgeWorkflowMedia,
 } from './src/workflow.js';
 import { getTtsProvider, speakToMp3 } from './src/sources/tts.js';
 import {
@@ -158,6 +160,12 @@ process.on('uncaughtException', (err) => {
 });
 
 const upload = multer({ dest: os.tmpdir(), limits: { fileSize: 25 * 1024 * 1024 } });
+// Live-recorded previews from the browser are 4 Mbps × video duration,
+// which on an 11-min Theranos workflow lands around 350 MB. Give them
+// their own multer instance with a 2 GB cap so the tiny default doesn't
+// 500 out on every recording, while the regular SFX/music endpoints
+// stay protected from accidental giant uploads.
+const previewUpload = multer({ dest: os.tmpdir(), limits: { fileSize: 2 * 1024 * 1024 * 1024 } });
 
 const isProd = process.env.NODE_ENV === 'production';
 const app = express();
@@ -168,6 +176,19 @@ app.use(express.json({ limit: '8mb' }));
 app.get('/api/workflows', async (_req, res) => {
   const all = await listWorkflows();
   res.json(all.map(toClient));
+});
+
+// Single-workflow GET. Lets pollers fetch just one workflow instead of
+// reading the whole list every tick. Added for the animated-region
+// poller in the Polishing modal.
+app.get('/api/workflows/:id', async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    res.json(toClient(w));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 app.post('/api/workflows', async (req, res) => {
@@ -218,6 +239,19 @@ app.post('/api/workflows/:id/reject', async (req, res) => {
   try {
     await rejectWorkflow(req.params.id);
     res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Purge just the heavy media (images + videos + cache + thumbs) for a
+// workflow without deleting the record. Keeps the script, prompts, narration
+// MP3s, SFX, music curve, and timeline edits. Resets status to 'script-ready'
+// so the next variants/render cycle works.
+app.post('/api/workflows/:id/purge-media', async (req, res) => {
+  try {
+    const removed = await purgeWorkflowMedia(req.params.id);
+    res.json({ ok: true, removed });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -668,6 +702,180 @@ app.post('/api/workflows/:id/apply-sfx', async (req, res) => {
   }
 });
 
+// Polishing preview. Renders <id>-preview.mp4 with ALL polish effects
+// (light overlays, vignettes, color tints, screen shake, frei0r, SFX,
+// music + curve, grain, captions) baked in at 720p / libx264 ultrafast.
+// Runs in the background; client polls workflow.progress for updates
+// and fetches /api/workflows/:id/preview/url when done. This NEVER
+// touches the production compile output -- the regular Compile button
+// stays the minimal fast pipeline.
+// In-memory lock per workflow id. Prevents the user from triggering a
+// second preview run on top of an already-running one (which used to
+// fight over the same workflow.progress field, making the bar appear
+// to bounce). Released in `finally`.
+const _activePreviewRuns = new Set();
+
+app.post('/api/workflows/:id/preview', async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    if (_activePreviewRuns.has(w.id)) {
+      return res.status(409).json({ error: 'preview already running for this workflow -- wait for it to finish' });
+    }
+    _activePreviewRuns.add(w.id);
+    // sceneLimit (optional, integer >= 1) trims the preview to the
+    // first N scenes -- handy for fast iteration while polishing.
+    const sceneLimit = Number.isInteger(Number(req.body?.sceneLimit))
+      ? Math.max(1, Number(req.body.sceneLimit))
+      : null;
+    // Fire in background; the workflow.progress field surfaces status.
+    (async () => {
+      try {
+        await patchWorkflow(w.id, { progress: { label: 'Preview: starting…', percent: 0 } });
+        const result = await renderPolishPreview(w.id, {
+          sceneLimit,
+          onProgress: async (label, percent) => {
+            try {
+              await patchWorkflow(w.id, {
+                progress: { label, percent: Math.max(0, Math.min(100, Math.round(percent))) },
+              });
+            } catch {}
+          },
+        });
+        await patchWorkflow(w.id, {
+          previewPath: result.previewPath,
+          previewRenderedAt: new Date().toISOString(),
+          progress: { label: 'Preview ready', percent: 100 },
+        });
+        // Clear progress shortly after so the UI returns to idle.
+        setTimeout(() => {
+          patchWorkflow(w.id, { progress: null }).catch(() => {});
+        }, 3000);
+      } catch (err) {
+        console.error(`[preview ${w.id}] failed: ${err.message}`);
+        await patchWorkflow(w.id, {
+          progress: { label: 'Preview failed: ' + err.message.slice(0, 200), percent: 0 },
+        }).catch(() => {});
+      } finally {
+        _activePreviewRuns.delete(w.id);
+      }
+    })();
+    res.json({ ok: true, message: 'preview started' });
+  } catch (err) {
+    _activePreviewRuns.delete(req.params.id);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Promote the recorded preview to the workflow's canonical upload
+// target. After this, the Upload stage (which reads workflow.outputUrl
+// = derived from outputPath) shows the recorded mp4 instead of the
+// minimal compile output. Reversible by triggering a fresh Compile.
+app.post('/api/workflows/:id/preview/promote-to-output', async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    if (!w.previewPath || !fs.existsSync(w.previewPath)) {
+      return res.status(404).json({ error: 'no preview to promote -- record one first' });
+    }
+    // Point outputPath at the recorded file. We deliberately don't
+    // move/rename it -- the file stays where it is and the workflow
+    // record gains a second pointer.
+    await patchWorkflow(w.id, {
+      outputPath: w.previewPath,
+      renderedAt: new Date().toISOString(),
+    });
+    res.json({
+      ok: true,
+      outputUrl: `/output/${path.basename(w.previewPath)}?v=${Date.now()}`,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Resolve the preview mp4 URL (or 404 if not rendered yet).
+app.get('/api/workflows/:id/preview/url', async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    if (!w.previewPath || !fs.existsSync(w.previewPath)) {
+      return res.status(404).json({ error: 'no preview yet -- click Preview with effects first' });
+    }
+    res.json({
+      url: `/output/${path.basename(w.previewPath)}?v=${encodeURIComponent(String(w.previewRenderedAt || ''))}`,
+      renderedAt: w.previewRenderedAt || null,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Live-recorded preview upload. Receives a WebM blob from the browser
+// (MediaRecorder output of the polishing player + overlays), saves it
+// to data/output/<id>-preview-recorded.webm, and exposes it via the
+// /output/ static route. Distinct from the ffmpeg-rendered preview so
+// the two paths never collide.
+app.post('/api/workflows/:id/preview/record', previewUpload.single('file'), async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    if (!req.file) return res.status(400).json({ error: 'no file uploaded' });
+    const outDir = path.dirname(w.outputPath || path.resolve('data/output', `${w.id}.mp4`));
+    // Stash the original WebM with a temp name so we can ffmpeg-convert it
+    // into an mp4 the rest of the pipeline (CapCut import, YouTube upload,
+    // QuickTime double-click) is happy with. Convert with libx264
+    // ultrafast + crf 24 -- faithful to the WebM source and quick enough
+    // that the user barely notices the extra step.
+    const tmpWebm = path.join(outDir, `${w.id}-preview-recorded.webm.tmp`);
+    const outName = `${w.id}-preview-recorded.mp4`;
+    const outPath = path.join(outDir, outName);
+    await fsp.rename(req.file.path, tmpWebm).catch(async () => {
+      await fsp.copyFile(req.file.path, tmpWebm);
+      await fsp.rm(req.file.path, { force: true });
+    });
+    // "full" quality uses a slower preset + lower CRF for visibly
+    // cleaner output (looks nearly identical to the source mp4).
+    // "draft" stays on ultrafast for the snappy iteration loop.
+    const isFull = req.body?.quality === 'full';
+    const preset = isFull ? 'veryfast' : 'ultrafast';
+    const crf = isFull ? '20' : '24';
+    const audioBitrate = isFull ? '320k' : '160k';
+    const { spawn } = await import('node:child_process');
+    await new Promise((resolve, reject) => {
+      const p = spawn('ffmpeg', [
+        '-y',
+        '-i', tmpWebm,
+        '-c:v', 'libx264', '-preset', preset, '-crf', crf,
+        '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', audioBitrate,
+        '-movflags', '+faststart',
+        outPath,
+      ], { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderr = '';
+      p.stderr.on('data', (d) => (stderr += d.toString()));
+      p.on('error', reject);
+      p.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`ffmpeg webm→mp4 ${code}: ${stderr.slice(-400)}`));
+      });
+    });
+    // Drop the WebM scratch -- the mp4 is the canonical artefact.
+    await fsp.rm(tmpWebm, { force: true }).catch(() => {});
+    await patchWorkflow(w.id, {
+      previewPath: outPath,
+      previewRenderedAt: new Date().toISOString(),
+    });
+    res.json({
+      ok: true,
+      url: `/output/${outName}?v=${Date.now()}`,
+      path: outPath,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // Light-effect helpers (Polishing → + Add Light Effect).
 // auto-detect scans the picked scene image for the brightest connected
 // region; render-glow produces the PNG that the compile-time overlay
@@ -863,6 +1071,34 @@ app.post('/api/workflows/:id/reset-timeline', async (req, res) => {
         : null,
     });
     res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Reveal the compiled mp4 in Finder so the user can drag it into a
+// real editor (CapCut, DaVinci Resolve, etc.) for polish work that's
+// faster or richer than our pipeline supports. macOS only -- `open -R`
+// selects the file in Finder. Falls back gracefully on other platforms.
+app.post('/api/workflows/:id/reveal-mp4', async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    const target = w.outputPath || w.outputPathBase;
+    if (!target) return res.status(400).json({ error: 'no compiled mp4 yet -- compile first' });
+    if (!fs.existsSync(target)) return res.status(404).json({ error: `mp4 missing on disk: ${target}` });
+    const { spawn } = await import('node:child_process');
+    if (process.platform === 'darwin') {
+      spawn('open', ['-R', target], { detached: true, stdio: 'ignore' }).unref();
+    } else if (process.platform === 'linux') {
+      // Linux: open the containing dir; -R-style selection isn't portable
+      spawn('xdg-open', [path.dirname(target)], { detached: true, stdio: 'ignore' }).unref();
+    } else if (process.platform === 'win32') {
+      spawn('explorer', ['/select,', target], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      return res.status(501).json({ error: `reveal not supported on ${process.platform}` });
+    }
+    res.json({ ok: true, path: target });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1376,7 +1612,9 @@ app.get('/thumbs/:id/:name', (req, res) => {
 });
 
 app.get('/output/:name', (req, res) => {
-  if (!/^[a-f0-9-]+\.mp4$/i.test(req.params.name)) return res.status(400).end();
+  // Allow hex IDs PLUS suffix tags like "-preview-recorded", "-preview-s1".
+  // Must end in .mp4 and contain only safe path chars (no slashes/dots/spaces).
+  if (!/^[a-zA-Z0-9_-]+\.mp4$/.test(req.params.name)) return res.status(400).end();
   const p = path.resolve('data/output', req.params.name);
   if (!fs.existsSync(p)) return res.status(404).end();
   res.sendFile(p);

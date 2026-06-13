@@ -488,6 +488,20 @@ export async function generateVideo({ prompt, imageBuf, seed }) {
     );
   }
 
+  // Wan 2.2 ships in three variants: a single-pass `Wan 2.2 I2V` model,
+  // and split "High Noise Expert" + "Low Noise Expert" that are designed
+  // to run as a two-stage pipeline. Using just the High Noise Expert
+  // alone yields gray / unrefined frames because the latents are never
+  // denoised by the Low Noise stage. Detect this footgun and tell the
+  // user to switch models BEFORE we spend 5 minutes generating noise.
+  if (m.includes('high noise') || m.includes('high_noise') || m.includes('highnoise')) {
+    throw new Error(
+      `Loaded model "${settings.model}" is the Wan 2.2 *High Noise Expert*, which only produces unrefined intermediate latents. ` +
+      `Switch to the single-pass "Wan 2.2 I2V" model (or pair High Noise + Low Noise via Draw Things' two-stage workflow). ` +
+      `Using the expert alone always produces gray output.`
+    );
+  }
+
   const numFrames = VIDEO_NUM_FRAMES() ?? settings.num_frames ?? 81;
   const width = settings.width || 768;
   const height = settings.height || 768;
@@ -499,14 +513,34 @@ export async function generateVideo({ prompt, imageBuf, seed }) {
   // dimensions so aspect matches the model's training distribution.
   const resizedBuf = await resizeImageToFit(imageBuf, width, height);
 
+  // Flow-matching `shift` parameter. Wan 2.2's recommended value is 5.0
+  // (printed in Draw Things' model picker). Without it Draw Things uses
+  // its default of ~1.0, which produces washed/desaturated frames on
+  // Wan. Newer Wan 2.1 also benefits from shift=5. Override per model
+  // family via env.
+  const shift = (() => {
+    const explicit = parseFloat(process.env.DRAW_THINGS_VIDEO_SHIFT || '');
+    if (Number.isFinite(explicit) && explicit > 0) return explicit;
+    if (m.includes('wan 2.2') || m.includes('wan2.2') || m.includes('wan_2.2')) return 5.0;
+    if (m.includes('wan 2.1') || m.includes('wan2.1') || m.includes('wan_2.1')) return 5.0;
+    if (m.includes('ltx')) return 3.0;
+    return 5.0; // safe fallback for any flow-matching video model
+  })();
+
+  // Steps: Wan 2.2 needs ~20-50 for clean output (we were defaulting to
+  // 16, way too low). Respect whatever the user has in Draw Things UI;
+  // fall back to 30 only when unset/zero.
+  const steps = Math.max(8, settings.steps || 30);
+  const cfg = settings.guidance_scale ?? 5;
+
   const body = {
     prompt,
     negative_prompt: NEGATIVE,
     seed: typeof seed === 'number' ? seed : -1,
     width,
     height,
-    steps: settings.steps || 16,
-    cfg_scale: settings.guidance_scale ?? 5,
+    steps,
+    cfg_scale: cfg,
     batch_size: 1,
     n_iter: 1,
     init_images: [resizedBuf.toString('base64')],
@@ -514,11 +548,24 @@ export async function generateVideo({ prompt, imageBuf, seed }) {
     // as "don't change anything" and return just the start frame. Let
     // Draw Things use its default for the loaded video model.
     num_frames: numFrames,
+    // Flow-matching shift, top-level. Draw Things 2.x rejects
+    // `override_settings` outright (422 "Unrecognized keys"), so we
+    // pass shift only at the root and rely on Draw Things forwarding
+    // it to the loaded video model's scheduler.
+    shift,
   };
+  // Only pass sampler_index when the user has explicitly set one in
+  // Draw Things' UI. Passing a hardcoded default ("Euler") trips
+  // Draw Things' 422 validator because valid options are version-
+  // specific (e.g. "Euler a" with the suffix). Letting Draw Things
+  // pick its own default uses whatever the loaded video model expects.
+  if (settings.sampler_index) {
+    body.sampler_index = settings.sampler_index;
+  }
 
   console.log(
     `[drawthings] generating video: model=${settings.model} ${width}x${height} ` +
-      `frames=${numFrames} steps=${body.steps}`
+      `frames=${numFrames} steps=${steps} shift=${shift} cfg=${cfg}`
   );
   const json = await postJson('/sdapi/v1/img2img', body, TIMEOUT_MS());
   const arr = Array.isArray(json.images) ? json.images : [];
