@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import WorkflowCard from './WorkflowCard.jsx';
+import ParallaxPanel from './ParallaxPanel.jsx';
 
 export default function WorkflowDetailPage({
   workflow,
@@ -74,6 +75,8 @@ export default function WorkflowDetailPage({
         onChange={onChange}
         onOpenUploader={onOpenUploader}
       />
+
+      <ParallaxPanel workflow={workflow} onChange={onChange} />
 
       {/* Danger-zone actions live at the bottom so they don't compete with
           the primary edit/render flow at the top of the card. */}

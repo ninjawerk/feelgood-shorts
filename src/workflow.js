@@ -1077,6 +1077,45 @@ export async function patchWorkflow(id, patch) {
           return allowed.includes(v) ? v : 'neutral';
         })(),
         durationSec: Math.max(2, Math.min(15, Number(s.durationSec) || 5)),
+        // Per-scene parallax animation config. null/undefined means
+        // "use workflow.animationDefaults". Custom shape carries the full
+        // per-axis camera path; preset shape just names a movement +
+        // intensity bucket.
+        animation: (() => {
+          const a = s.animation;
+          if (!a || typeof a !== 'object') return prevScenes[idx]?.animation || null;
+          const ALLOWED_MOVEMENT = new Set([
+            'dolly-in', 'dolly-out', 'pan-left', 'pan-right',
+            'tilt-up', 'tilt-down', 'orbit',
+          ]);
+          const ALLOWED_PRESET = new Set(['subtle', 'medium', 'dramatic', 'custom']);
+          const ALLOWED_TYPE = new Set(['parallax3d', 'classic', 'none']);
+          const out = {
+            type: ALLOWED_TYPE.has(a.type) ? a.type : 'parallax3d',
+            movement: ALLOWED_MOVEMENT.has(a.movement) ? a.movement : 'dolly-in',
+            preset: ALLOWED_PRESET.has(a.preset) ? a.preset : 'subtle',
+            durationSec:
+              a.durationSec === null
+                ? null
+                : Math.max(1, Math.min(15, Number(a.durationSec) || 4)),
+          };
+          if (out.preset === 'custom' && a.custom && typeof a.custom === 'object') {
+            const c = a.custom;
+            const clamp = (v, lo, hi, def) => Math.max(lo, Math.min(hi, Number(v) ?? def));
+            out.custom = {
+              startX: clamp(c.startX, -1, 1, 0),
+              startY: clamp(c.startY, -1, 1, 0),
+              startZ: clamp(c.startZ, -1, 1, 0.05),
+              endX:   clamp(c.endX,   -1, 1, 0),
+              endY:   clamp(c.endY,   -1, 1, 0),
+              endZ:   clamp(c.endZ,   -1, 1, 0),
+              strength: clamp(c.strength, 0, 2, 1),
+              easing: ['linear','ease-in','ease-out','ease-in-out'].includes(c.easing)
+                ? c.easing : 'ease-in-out',
+            };
+          }
+          return out;
+        })(),
         cast: Array.isArray(s.cast)
           ? s.cast
               .filter((r) => r && (typeof r === 'string' || r.id))
@@ -1113,6 +1152,27 @@ export async function patchWorkflow(id, patch) {
             : prevScenes[idx]?.imageQuality,
         };
       });
+    }
+    // Workflow-wide parallax animation default. Per-scene `animation` field
+    // (above) can override; if a scene's animation is null/undefined, this
+    // default applies. Same shape as the per-scene field.
+    if (patch.animationDefaults && typeof patch.animationDefaults === 'object') {
+      const a = patch.animationDefaults;
+      const ALLOWED_MOVEMENT = new Set([
+        'dolly-in', 'dolly-out', 'pan-left', 'pan-right',
+        'tilt-up', 'tilt-down', 'orbit',
+      ]);
+      const ALLOWED_PRESET = new Set(['subtle', 'medium', 'dramatic']);
+      const ALLOWED_TYPE = new Set(['parallax3d', 'classic', 'none']);
+      w.animationDefaults = {
+        type: ALLOWED_TYPE.has(a.type) ? a.type : 'parallax3d',
+        movement: ALLOWED_MOVEMENT.has(a.movement) ? a.movement : 'dolly-in',
+        preset: ALLOWED_PRESET.has(a.preset) ? a.preset : 'subtle',
+        durationSec:
+          a.durationSec === null
+            ? null
+            : Math.max(1, Math.min(15, Number(a.durationSec) || 4)),
+      };
     }
     if (patch.voiceSettings && typeof patch.voiceSettings === 'object') {
       w.voiceSettings = w.voiceSettings || { voice: null, speed: null };

@@ -122,6 +122,7 @@ import {
   rebuildStoryPrompts,
   purgeWorkflowMedia,
 } from './src/workflow.js';
+import { updateWorkflow } from './src/store.js';
 import { getTtsProvider, speakToMp3 } from './src/sources/tts.js';
 import {
   listSfx,
@@ -653,6 +654,196 @@ app.post('/api/workflows/:id/pick-variant', async (req, res) => {
     res.json(toClient(w));
   } catch (err) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+// ─── Parallax engine — Phase 1 (depth foundation) ─────────────────────────
+// Generates an AI depth map for a scene's picked image. Caches at
+// data/workflows/<id>/scene-<idx>-depth.png. Subsequent calls return the
+// cached file unless `force: true` is passed in the body.
+app.post('/api/workflows/:id/scenes/:idx/depth', async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    const idx = Number(req.params.idx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= (w.storyScenes?.length || 0)) {
+      return res.status(400).json({ error: 'invalid scene index' });
+    }
+    const { ensureSceneDepth } = await import('./src/parallax/depth.js');
+    const workflowDir = path.resolve('data/workflows', w.id);
+    const result = await ensureSceneDepth(workflowDir, idx, {
+      force: req.body?.force === true,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Render one scene's parallax clip. Generates depth on the fly if it's
+// missing (so callers don't need to pre-warm). Writes to
+// data/workflows/<id>/scene-<idx>-parallax.mp4 and returns its path.
+app.post('/api/workflows/:id/scenes/:idx/parallax', async (req, res) => {
+  try {
+    const w = await getWorkflow(req.params.id);
+    if (!w) return res.status(404).json({ error: 'workflow not found' });
+    const idx = Number(req.params.idx);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= (w.storyScenes?.length || 0)) {
+      return res.status(400).json({ error: 'invalid scene index' });
+    }
+    const animation = req.body?.animation || w.storyScenes[idx].animation || {
+      movement: 'dolly-in',
+      preset: 'subtle',
+    };
+    const durationSec = Math.max(1, Math.min(15, Number(req.body?.durationSec) || 4));
+    const width = Number(req.body?.width) || 1280;
+    const height = Number(req.body?.height) || 720;
+
+    const workflowDir = path.resolve('data/workflows', w.id);
+    const { ensureSceneDepth } = await import('./src/parallax/depth.js');
+    const { renderParallaxClip } = await import('./src/parallax/render.js');
+
+    const imagePath = path.join(workflowDir, `scene-${idx}.png`);
+    const { depthPath } = await ensureSceneDepth(workflowDir, idx);
+    const outputPath = path.join(workflowDir, `scene-${idx}-parallax.mp4`);
+
+    const result = await renderParallaxClip({
+      imagePath,
+      depthPath,
+      animation,
+      durationSec,
+      outputPath,
+      width,
+      height,
+    });
+
+    res.json({
+      ok: true,
+      outputPath,
+      url: `/api/workflows/${w.id}/scenes/${idx}/parallax-clip?v=${Date.now()}`,
+      ...result,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Batch-render parallax for every scene in a workflow. Iterates one at a
+// time (the renderer is CPU-bound; parallelizing wastes cores fighting
+// each other for cache). Per-scene animation field takes priority over the
+// workflow-wide `animationDefaults`. Skips scenes where animation.type ===
+// 'none'. Surfaces per-scene progress so the UI can poll.
+const _activeBatchParallax = new Set();
+app.post('/api/workflows/:id/parallax/batch', async (req, res) => {
+  const id = req.params.id;
+  if (_activeBatchParallax.has(id)) {
+    return res.status(409).json({ error: 'batch already running for this workflow' });
+  }
+  _activeBatchParallax.add(id);
+  try {
+    const w = await getWorkflow(id);
+    if (!w) {
+      _activeBatchParallax.delete(id);
+      return res.status(404).json({ error: 'workflow not found' });
+    }
+    const scenes = w.storyScenes || [];
+    const defaults = w.animationDefaults || {
+      type: 'parallax3d', movement: 'dolly-in', preset: 'subtle', durationSec: 4,
+    };
+    const width = Number(req.body?.width) || 1280;
+    const height = Number(req.body?.height) || 720;
+    const force = req.body?.force === true;
+
+    // Fire-and-forget so the caller can poll progress via GET workflow.
+    res.json({ ok: true, total: scenes.length, started: true });
+
+    (async () => {
+      const { ensureSceneDepth } = await import('./src/parallax/depth.js');
+      const { renderParallaxClip } = await import('./src/parallax/render.js');
+      const workflowDir = path.resolve('data/workflows', id);
+      const totals = { ok: 0, skipped: 0, failed: 0, frames: 0 };
+      const tStart = Date.now();
+      for (let i = 0; i < scenes.length; i++) {
+        const s = scenes[i];
+        const anim = s.animation || defaults;
+        if (anim?.type === 'none') {
+          totals.skipped++;
+          continue;
+        }
+        const outputPath = path.join(workflowDir, `scene-${i}-parallax.mp4`);
+        if (!force && fs.existsSync(outputPath)) {
+          // Cached output exists — skip unless force=true.
+          totals.skipped++;
+          continue;
+        }
+        try {
+          await updateWorkflow(id, (w) => {
+            w.progress = {
+              label: `Parallax · scene ${i + 1}/${scenes.length}`,
+              percent: Math.round((i / scenes.length) * 100),
+            };
+            return w;
+          });
+          const { depthPath } = await ensureSceneDepth(workflowDir, i);
+          const imagePath = path.join(workflowDir, `scene-${i}.png`);
+          const duration = anim.durationSec || defaults.durationSec || 4;
+          const r = await renderParallaxClip({
+            imagePath, depthPath,
+            animation: anim,
+            durationSec: duration,
+            outputPath, width, height,
+          });
+          totals.ok++;
+          totals.frames += r.frames;
+        } catch (err) {
+          console.error(`[parallax/batch ${id}] scene ${i} failed:`, err);
+          totals.failed++;
+        }
+      }
+      await updateWorkflow(id, (w) => {
+        w.progress = null;
+        w.parallaxBatchSummary = {
+          ...totals,
+          totalMs: Date.now() - tStart,
+          finishedAt: new Date().toISOString(),
+        };
+        return w;
+      });
+    })().catch((err) => {
+      console.error(`[parallax/batch ${id}] catastrophic failure:`, err);
+    }).finally(() => {
+      _activeBatchParallax.delete(id);
+    });
+  } catch (err) {
+    _activeBatchParallax.delete(id);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Serve a rendered parallax clip back to the browser.
+app.get('/api/workflows/:id/scenes/:idx/parallax-clip', async (req, res) => {
+  const { id } = req.params;
+  const idx = Number(req.params.idx);
+  if (!/^[a-f0-9-]+$/i.test(id) || !Number.isInteger(idx)) return res.status(400).end();
+  const clipPath = path.resolve('data/workflows', id, `scene-${idx}-parallax.mp4`);
+  if (!fs.existsSync(clipPath)) return res.status(404).end();
+  res.sendFile(clipPath);
+});
+
+// Serve a cached depth map back to the browser (used by the WebGL preview
+// in Phase 3 + the depth-paint UI in Phase 4).
+app.get('/api/workflows/:id/scenes/:idx/depth-image', async (req, res) => {
+  try {
+    const { id } = req.params;
+    const idx = Number(req.params.idx);
+    if (!/^[a-f0-9-]+$/i.test(id) || !Number.isInteger(idx)) {
+      return res.status(400).end();
+    }
+    const depthPath = path.resolve('data/workflows', id, `scene-${idx}-depth.png`);
+    if (!fs.existsSync(depthPath)) return res.status(404).end();
+    res.sendFile(depthPath);
+  } catch (err) {
+    res.status(500).end();
   }
 });
 
