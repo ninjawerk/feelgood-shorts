@@ -2,7 +2,6 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { downloadFreesoundPreview } from './sources/freesound.js';
-import { scrapeMyinstantsPage, downloadMyinstantsSound } from './sources/myinstants.js';
 import { probe } from './downloader.js';
 
 const SFX_DIR = path.resolve('data/sfx');
@@ -113,63 +112,4 @@ export async function importLocal({ filePath, name }) {
 export function sfxFilePath(filename) {
   if (!/^sfx-[a-f0-9-]+\.[a-z0-9]+$/i.test(filename)) return null;
   return path.join(SFX_DIR, filename);
-}
-
-/**
- * Bulk-import all sounds from a myinstants page. Skips entries already in the
- * library (matched by slug). Returns { added, skipped, errors }.
- */
-export async function importFromMyinstants(pageUrl) {
-  const items = await scrapeMyinstantsPage(pageUrl);
-  if (items.length === 0) throw new Error('No sounds found on that page');
-  const existing = await readAll();
-  const existingSlugs = new Set(
-    existing.filter((s) => s.source === 'myinstants').map((s) => s.sourceId)
-  );
-  await fs.mkdir(SFX_DIR, { recursive: true });
-
-  let added = 0;
-  let skipped = 0;
-  const errors = [];
-  const newRecords = [];
-
-  await Promise.all(
-    items.map(async (item) => {
-      if (existingSlugs.has(item.slug)) {
-        skipped++;
-        return;
-      }
-      try {
-        const id = randomUUID();
-        const filename = `sfx-${id}.mp3`;
-        const outPath = path.join(SFX_DIR, filename);
-        await downloadMyinstantsSound(item.url, outPath);
-        const info = await probe(outPath).catch(() => ({ duration: 0 }));
-        newRecords.push({
-          id,
-          filename,
-          name: item.name,
-          source: 'myinstants',
-          sourceId: item.slug,
-          license: 'unknown',
-          duration: info.duration,
-          attribution: `myinstants.com (${item.slug})`,
-          addedAt: new Date().toISOString(),
-        });
-        added++;
-      } catch (err) {
-        errors.push(`${item.name}: ${err.message}`);
-      }
-    })
-  );
-
-  if (newRecords.length > 0) {
-    await enqueue(async () => {
-      const all = await readAll();
-      all.push(...newRecords);
-      await writeAll(all);
-    });
-  }
-
-  return { added, skipped, errors, total: items.length };
 }

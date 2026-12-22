@@ -237,7 +237,7 @@ export default function App() {
       );
     }
     if (view.page === 'detail') {
-      // Story workflows: redirect to the appropriate stage. Reddit/Pexels
+      // Story workflows: redirect to the appropriate stage. Pexels
       // workflows fall through to the legacy single-page card view.
       if (selectedWorkflow?.sourceMode === 'story') {
         const stage = nextStage(selectedWorkflow);

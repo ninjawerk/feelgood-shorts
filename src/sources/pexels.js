@@ -57,7 +57,6 @@ export async function fetchPexelsCandidates(config, opts = {}) {
       title: (v.user?.name ? `${v.user.name}` : 'Pexels video') + ` — ${v.duration}s`,
       score: null, // Pexels has no engagement metric exposed
       duration: v.duration,
-      subreddit: null,
       author: v.user?.name || 'pexels',
       previewUrl: v.image,
       pexelsId: v.id,

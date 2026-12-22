@@ -44,8 +44,7 @@ export default function WorkflowListPage({ workflows, activeProfile, onOpen, onN
         return (w.clips || []).some(
           (c) =>
             (c.title || '').toLowerCase().includes(q) ||
-            (c.caption || '').toLowerCase().includes(q) ||
-            (c.subreddit || '').toLowerCase().includes(q)
+            (c.caption || '').toLowerCase().includes(q)
         );
       });
     }

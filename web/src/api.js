@@ -89,7 +89,6 @@ export const api = {
   deleteSfx: (id) => json('DELETE', `/api/sfx/${id}`),
   searchSfx: (q) => json('GET', `/api/sfx/search?q=${encodeURIComponent(q)}`),
   importFreesound: (freesoundId) => json('POST', '/api/sfx/import-freesound', { freesoundId }),
-  importMyinstants: (pageUrl) => json('POST', '/api/sfx/import-myinstants', { pageUrl }),
   uploadSfx: async (file) => {
     const fd = new FormData();
     fd.append('file', file);

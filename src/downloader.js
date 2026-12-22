@@ -18,27 +18,6 @@ function run(cmd, args) {
 }
 
 /**
- * Download a Reddit video post to `outPath` (mp4, video+audio merged).
- */
-export async function downloadVideo(redditUrl, outPath) {
-  const args = [
-    '--no-playlist',
-    '--no-warnings',
-    '--quiet',
-    '--no-progress',
-    '-f',
-    'bestvideo[ext=mp4]+bestaudio/best[ext=mp4]/best',
-    '--merge-output-format',
-    'mp4',
-    '-o',
-    outPath,
-    redditUrl,
-  ];
-  await run('yt-dlp', args);
-  return outPath;
-}
-
-/**
  * Download a direct media URL (e.g. Pexels mp4) straight to disk.
  */
 export async function downloadDirect(url, outPath) {
@@ -49,12 +28,10 @@ export async function downloadDirect(url, outPath) {
 }
 
 /**
- * Dispatch by candidate type — Reddit posts go through yt-dlp (separate audio
- * streams need merging), Pexels gives us a direct mp4 URL.
+ * Download a candidate clip. Candidates carry a direct mp4 URL.
  */
 export async function downloadCandidate(candidate, outPath) {
-  if (candidate.type === 'pexels') return downloadDirect(candidate.downloadUrl, outPath);
-  return downloadVideo(candidate.downloadUrl || candidate.url, outPath);
+  return downloadDirect(candidate.downloadUrl || candidate.url, outPath);
 }
 
 /**

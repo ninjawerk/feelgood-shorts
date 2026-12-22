@@ -397,7 +397,7 @@ async function normalizeClip({
     '-map',
     hasAudio ? '0:a:0?' : '1:a:0',
     // Encoder args resolved by helper — VideoToolbox on macOS, libx264
-    // elsewhere. This is the Reddit / Pexels Shorts compile path.
+    // elsewhere. This is the Pexels Shorts compile path.
     ...videoEncoderArgs('short', 'final'),
     '-bf',
     '2',

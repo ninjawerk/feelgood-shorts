@@ -128,7 +128,6 @@ import {
   listSfx,
   deleteSfx,
   importFromFreesound,
-  importFromMyinstants,
   importLocal,
   sfxFilePath,
 } from './src/sfx.js';
@@ -1415,19 +1414,6 @@ app.post('/api/sfx/import-freesound', async (req, res) => {
   }
 });
 
-app.post('/api/sfx/import-myinstants', async (req, res) => {
-  try {
-    const pageUrl = req.body?.pageUrl;
-    if (!pageUrl || !pageUrl.startsWith('https://www.myinstants.com/')) {
-      return res.status(400).json({ error: 'pageUrl must be a myinstants.com URL' });
-    }
-    const result = await importFromMyinstants(pageUrl);
-    res.json(result);
-  } catch (err) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
 app.post('/api/sfx/upload', upload.single('file'), async (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'file missing' });
@@ -1880,10 +1866,9 @@ function toClient(w) {
       const v = shortHash(c.url + '|' + (w.imagesUpdatedAt || ''));
       return {
         index: c.index,
-        type: c.type || 'reddit',
+        type: c.type || 'pexels',
         url: c.url,
         title: c.title,
-        subreddit: c.subreddit,
         author: c.author,
         caption: c.caption,
         duration: c.duration,
@@ -1935,7 +1920,6 @@ function toClient(w) {
       title: c.title,
       score: c.score,
       duration: c.duration,
-      subreddit: c.subreddit,
       author: c.author,
       previewUrl: c.previewUrl,
     })),

@@ -39,11 +39,11 @@ export default function ClipTile({
     >
       <div className="clip-media">
         {typeof clip.score === 'number' && (
-          <span className="score-badge" title="Reddit upvotes">
+          <span className="score-badge" title="Score">
             ⬆ {clip.score >= 1000 ? `${(clip.score / 1000).toFixed(1)}k` : clip.score}
           </span>
         )}
-        {clip.type && clip.type !== 'reddit' && (
+        {clip.type && (
           <span className="source-badge" title={clip.type}>
             {clip.type === 'pexels' ? '🎬 Pexels' : clip.type}
           </span>
@@ -104,7 +104,7 @@ export default function ClipTile({
           </button>
         )}
       </div>
-      <div className="clip-meta" title={`${clip.title}\nr/${clip.subreddit} • u/${clip.author}`}>
+      <div className="clip-meta" title={`${clip.title}\n${clip.author || ''}`}>
         <span className="num">{index + 1}.</span>{' '}
         <EditableText
           value={clip.caption}

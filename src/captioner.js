@@ -1,7 +1,7 @@
 const MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 
 /**
- * Generate short, punchy captions for a list of Reddit post titles.
+ * Generate short, punchy captions for a list of clip titles.
  * Returns an array of strings (same length as titles).
  * Falls back to a cleaned version of the title if Gemini fails.
  */
@@ -11,7 +11,7 @@ export async function generateCaptions(titles, context = '') {
 
   const ctx = context ? `Channel context: ${context}\n\n` : '';
   const prompt = `${ctx}You are writing captions for a short video compilation on YouTube Shorts.
-For each numbered Reddit post title below, write a single punchy caption of 3-7 words that describes what the viewer will see. Match the tone of the channel context if provided. No emojis. No quotes. No trailing punctuation.
+For each numbered clip title below, write a single punchy caption of 3-7 words that describes what the viewer will see. Match the tone of the channel context if provided. No emojis. No quotes. No trailing punctuation.
 
 Return ONLY a JSON array of strings, one per input, in the same order.
 

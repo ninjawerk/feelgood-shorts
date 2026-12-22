@@ -263,11 +263,9 @@ async function prepareWorkflow(id) {
     ? { enabled: true, query: pexelsQuery }
     : { enabled: false, query: '' };
 
-  const hasReddit = (sources.reddit?.subreddits?.length || 0) > 0;
-  const hasPexels = !!pexelsQuery;
-  if (!hasReddit && !hasPexels) {
+  if (!pexelsQuery) {
     throw new Error(
-      `No content source. Add subreddits in Settings, set a Pexels query, or provide a workflow prompt.`
+      `No content source. Set a Pexels query in Settings or provide a workflow prompt.`
     );
   }
 
@@ -366,7 +364,6 @@ async function downloadAndAttachClip({ workflowId, dir, candidate, slotIndex }) 
   await markUsed({
     url: candidate.url,
     title: candidate.title,
-    subreddit: candidate.subreddit,
     workflowId,
   });
   const clip = {
@@ -375,7 +372,6 @@ async function downloadAndAttachClip({ workflowId, dir, candidate, slotIndex }) 
     url: candidate.url,
     downloadUrl: candidate.downloadUrl,
     title: candidate.title,
-    subreddit: candidate.subreddit,
     author: candidate.author,
     score: candidate.score,
     duration: info.duration,
@@ -500,14 +496,12 @@ async function renderWorkflow(id) {
   const finalPath = path.join(OUTPUT_DIR, `${id}.mp4`);
 
   // Ranking format precedence: workflow-level rankingTopic wins; otherwise fall
-  // back to the channel's rankingFormat.topic (if enabled). Only Reddit-only
-  // workflows ever use the ranking layout — mixed/Pexels keep bottom captions.
+  // back to the channel's rankingFormat.topic (if enabled).
   const profile = w.profileId ? await getProfile(w.profileId) : null;
-  const allReddit = (w.clips || []).every((c) => (c.type || 'reddit') === 'reddit');
   const rf = profile?.config?.rankingFormat;
   const channelTopic = rf?.enabled && rf?.topic?.trim() ? rf.topic.trim() : '';
   const effectiveTopic = w.rankingTopic?.trim() || channelTopic;
-  const useRanking = allReddit && !!effectiveTopic;
+  const useRanking = !!effectiveTopic;
 
   if (w.sourceMode === 'story') {
     // Story mode: render silent scene clips lazily here (per pick / re-roll
@@ -1677,8 +1671,8 @@ export async function uploadWorkflow(id) {
 
 /**
  * Re-run the prepare step on a workflow whose initial preparation failed
- * (typically because an external dependency wasn't ready — Reddit rate limit,
- * Draw Things not running, etc.). Clears the existing partial output and
+ * (typically because an external dependency wasn't ready — Draw Things not
+ * running, etc.). Clears the existing partial output and
  * starts over.
  */
 export async function retryWorkflow(id) {
@@ -1718,7 +1712,7 @@ export async function rerenderWorkflow(id) {
     throw new Error(`workflow is currently ${w.status}; wait for it to finish`);
   }
   // Story workflows render clips lazily inside renderWorkflow now, so the
-  // "must have N clips already" check no longer applies. Pexels/Reddit
+  // "must have N clips already" check no longer applies. Pexels
   // workflows still need their pre-fetched clips.
   if (w.sourceMode !== 'story' && (w.clips || []).length < 5) {
     throw new Error('missing clips');

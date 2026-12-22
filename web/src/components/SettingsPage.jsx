@@ -3,7 +3,6 @@ import { api } from '../api.js';
 import VoiceLibrary from './VoiceLibrary.jsx';
 
 export default function SettingsPage({ profile, onChange, onDisconnected }) {
-  const [subsText, setSubsText] = useState('');
   const [pexelsEnabled, setPexelsEnabled] = useState(false);
   const [pexelsQuery, setPexelsQuery] = useState('');
   const [prompt, setPrompt] = useState('');
@@ -30,7 +29,6 @@ export default function SettingsPage({ profile, onChange, onDisconnected }) {
   }, []);
 
   useEffect(() => {
-    setSubsText((profile.config?.sources?.reddit?.subreddits || []).join('\n'));
     setPexelsEnabled(profile.config?.sources?.pexels?.enabled || false);
     setPexelsQuery(profile.config?.sources?.pexels?.query || '');
     setPrompt(profile.config?.prompt || '');
@@ -45,11 +43,9 @@ export default function SettingsPage({ profile, onChange, onDisconnected }) {
     setError(null);
     setSaved(false);
     try {
-      const subreddits = subsText.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
       await api.updateProfile(profile.id, {
         config: {
           sources: {
-            reddit: { subreddits },
             pexels: { enabled: pexelsEnabled, query: pexelsQuery },
           },
           prompt,
@@ -82,21 +78,6 @@ export default function SettingsPage({ profile, onChange, onDisconnected }) {
       </div>
 
       <section className="settings-section">
-        <h2>🟠 Reddit — subreddits</h2>
-        <p className="settings-hint">
-          One per line. <code>r/</code> prefix optional. Only Reddit-hosted videos under 60s are
-          considered. Top-of-week is fetched from each.
-        </p>
-        <textarea
-          rows={8}
-          value={subsText}
-          onChange={(e) => setSubsText(e.target.value)}
-          placeholder={'IllegallySmolCats\nCatswithjobs'}
-          spellCheck={false}
-        />
-      </section>
-
-      <section className="settings-section">
         <h2>
           🎬 Pexels — royalty-free stock videos{' '}
           <span className="optional">(optional)</span>
@@ -124,11 +105,10 @@ export default function SettingsPage({ profile, onChange, onDisconnected }) {
       </section>
 
       <section className="settings-section">
-        <h2>🏆 Ranking format <span className="optional">(Reddit-only workflows)</span></h2>
+        <h2>🏆 Ranking format <span className="optional">(clip compilations)</span></h2>
         <p className="settings-hint">
           Use a "Ranking Best <em>topic</em>" title banner with numbered list captions revealed
-          progressively. Only applies when all 5 clips are Reddit-sourced — mixed/Pexels workflows
-          fall back to the standard bottom caption.
+          progressively. Applies to clip compilations, not to story workflows.
         </p>
         <label className="checkbox-row">
           <input
