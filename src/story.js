@@ -461,7 +461,7 @@ export async function generateSceneVariants(id, sceneIndex, workflowDirPath, cou
  * Output: workflow has scene.variants populated for all scenes, all
  * scene-<i>.mp3 files written. Caller transitions status to 'variants-ready'.
  *
- * Status during run is 'scraping' with progress labels. Resumption-aware:
+ * Status during run is 'preparing' with progress labels. Resumption-aware:
  * skips scenes that already have variants[] + audio mp3 on disk.
  */
 export async function generateAllSceneVariants(id, workflowDirPath, count = 5) {

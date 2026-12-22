@@ -3,7 +3,7 @@ import { api } from '../api.js';
 import ClipTile from './ClipTile.jsx';
 
 const STATUS_EMOJI = {
-  scraping: '🔍',
+  preparing: '🔍',
   'script-ready': '📝',
   'variants-ready': '✨',
   ready: '✨',

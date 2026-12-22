@@ -16,7 +16,7 @@ export default function Sidebar({
   return (
     <aside className="sidebar">
       <div className="sidebar-brand">
-        <span className="brand-emoji">🐱✨</span>
+        <span className="brand-emoji">✨</span>
         <span>Feel-Good Shorts</span>
       </div>
 

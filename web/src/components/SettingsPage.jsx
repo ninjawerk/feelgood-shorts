@@ -83,8 +83,8 @@ export default function SettingsPage({ profile, onChange, onDisconnected }) {
           <span className="optional">(optional)</span>
         </h2>
         <p className="settings-hint">
-          Pulls vertical clips from Pexels matching the query. Stock content rather than
-          internet-viral, but cleanly licensed.
+          Pulls vertical clips from Pexels matching the query. Stock content with a clear
+          licence.
         </p>
         <label className="checkbox-row">
           <input
@@ -100,7 +100,7 @@ export default function SettingsPage({ profile, onChange, onDisconnected }) {
           value={pexelsQuery}
           disabled={!pexelsEnabled}
           onChange={(e) => setPexelsQuery(e.target.value)}
-          placeholder="e.g. cats playing, japanese landmarks, world flags"
+          placeholder="e.g. mountain lakes, japanese landmarks, world flags"
         />
       </section>
 
@@ -124,7 +124,7 @@ export default function SettingsPage({ profile, onChange, onDisconnected }) {
           value={rankingTopic}
           disabled={!rankingEnabled}
           onChange={(e) => setRankingTopic(e.target.value)}
-          placeholder="e.g. cat moments, fail compilations, cut-off memes"
+          placeholder="e.g. mountain lakes, city skylines, ocean waves"
           maxLength={60}
         />
       </section>

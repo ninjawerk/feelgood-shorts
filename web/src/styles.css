@@ -3882,7 +3882,7 @@ main {
   font-size: 11px;
   letter-spacing: 0.05em;
 }
-.status.scraping { background: #2c2719; color: #f5c542; }
+.status.preparing { background: #2c2719; color: #f5c542; }
 .status.ready    { background: #1a2a1c; color: #7ad19c; }
 .status.rendering{ background: #2a2419; color: #f5c542; }
 .status.done     { background: #1a2330; color: #6bb5ff; }

@@ -13,8 +13,8 @@ Setup:
         modelscope download iic/CosyVoice2-0.5B \\
             --local_dir CosyVoice/pretrained_models/CosyVoice2-0.5B
   4. Pick a 5-15 second reference clip of the narrator voice you want.
-     yt-dlp + ffmpeg works well — find a YT video with the voice you like,
-     download the audio, cut a clean 10s segment with no music.
+     Record your own voice, or use a recording you have the rights to, and
+     cut a clean 10s segment with no music (ffmpeg works well).
   5. Add these to feelgood-shorts/.env:
         COSYVOICE_PATH=/absolute/path/to/CosyVoice
         COSYVOICE_MODEL=pretrained_models/CosyVoice2-0.5B

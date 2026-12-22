@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * One-off: set proper YouTube title/description/tags on the 5 Norse
- * workflows. Bypasses generatedDefaults (which still emits the cat-comp
+ * workflows. Bypasses generatedDefaults (which emits the clip-compilation
  * boilerplate) by writing to `overrides` directly.
  */
 const API = 'http://localhost:3100';

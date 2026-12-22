@@ -1,7 +1,7 @@
 import React from 'react';
 
 const STATUS_LABEL = {
-  scraping: 'Generating…',
+  preparing: 'Generating…',
   'script-ready': 'Script ready',
   'variants-ready': 'Variants ready · pick',
   ready: 'Ready to render',

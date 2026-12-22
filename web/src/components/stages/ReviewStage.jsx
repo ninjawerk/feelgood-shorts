@@ -44,7 +44,7 @@ export default function ReviewStage({ workflow: w, onBack, onChange, onNavigate 
     return hasPick && s.imageQuality !== 'full';
   }).length;
   const isProcessing =
-    w.status === 'scraping' || w.status === 'rendering' || pendingRegen.size > 0;
+    w.status === 'preparing' || w.status === 'rendering' || pendingRegen.size > 0;
   const allFull = isReviewDone(w);
 
   // Auto-clear pendingRegen when status settles.

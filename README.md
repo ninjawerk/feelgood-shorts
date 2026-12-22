@@ -15,7 +15,7 @@ are used only at well-defined seams.
 
 For each story:
 
-- **A Claude/Gemini-generated script** of ~20 scenes — hook, arc, payoff, moral.
+- **A Claude/Gemini-generated script** of 10 scenes by default (`STORY_SCENE_COUNT`) — hook, arc, payoff, moral.
   Each scene has its own narration, image-prompt action, and mood tag
   (sad, awe, tense, excited, triumphant, hopeful, …).
 - **A consistent cast** — characters carry the same description across every
@@ -24,7 +24,10 @@ For each story:
   [Draw Things](https://drawthings.ai), quick-preview quality for picking,
   then full-quality regen at compile time using the same seed.
 - **Narration** with mood-aware pacing — sad scenes slow down, excited ones
-  pick up, the final beat lands with extra weight.
+  pick up, the final beat lands with extra weight. Seven engines are wired in
+  behind one `TTS_PROVIDER` switch: ElevenLabs, Fish Audio, CosyVoice, Edge-TTS,
+  Kokoro, Piper and macOS `say`. With ElevenLabs the scene's mood tag also sets
+  the voice settings (stability, similarity, style).
 - **Depth-aware parallax** that adapts to the scene's mood — gentle drift for
   tender scenes, slow push-in for tense ones, pull-out reveals for triumphs.
 - **Whisper-aligned word-by-word captions** matched against the original
@@ -52,7 +55,7 @@ prompt
       ↓ user picks one in the Images tab
   Draw Things (SDXL, full quality) → scene-N.png
       ↓
-  Kokoro / Piper TTS (with mood-aware speed) → scene-N.mp3
+  TTS: ElevenLabs / Fish Audio / CosyVoice / Edge-TTS / Kokoro / Piper (mood-aware) → scene-N.mp3
       ↓
   depth_parallax.py (MiDaS + OpenCV warp, mood-driven motion) → clip-N.mp4
       ↓ for each clip in parallel (CLIP_RENDER_CONCURRENCY)
@@ -138,6 +141,9 @@ Open `http://localhost:3100`.
 | `DRAW_THINGS_WIDTH/HEIGHT` | SDXL output resolution (default 1024×1792) |
 | `KOKORO_MODEL` / `KOKORO_VOICES` | Paths to Kokoro ONNX model + voices bin |
 | `KOKORO_VOICE` | Default Kokoro voice (try `bm_fable`, `am_onyx`) |
+| `TTS_PROVIDER` | Narration engine: `elevenlabs`, `fish`, `cosyvoice`, `edge`, `kokoro`, `piper` or `say` (default) |
+| `ELEVENLABS_API_KEY` / `ELEVENLABS_VOICE_ID` / `ELEVENLABS_MODEL_ID` | ElevenLabs narration (model default `eleven_turbo_v2_5`) |
+| `SCRIPT_PROVIDER` | `gemini` (default) or `claude` for script generation |
 | `TTS_BASE_SPEED` | Global TTS base speed multiplier (default `1.15`) |
 | `CLIP_RENDER_CONCURRENCY` | Parallel clip-render workers (default `3`, max `8`) |
 | `WHISPER_ALIGN` | `true`/`false` — use Whisper for caption timing |
@@ -200,10 +206,10 @@ Other scripts:
 |---|---|
 | Backend | Node 22 + Express |
 | Frontend | React 18 + Vite (SPA, hand-rolled hash routing) |
-| Script gen | Claude CLI (default) / Gemini (fallback) |
+| Script gen | Gemini (default) / Claude CLI (`SCRIPT_PROVIDER=claude`) |
 | Image gen | SDXL via Draw Things HTTP API |
 | Depth / motion | MiDaS + OpenCV per-frame warp |
-| TTS | Kokoro ONNX (recommended) / Piper / macOS `say` |
+| TTS | ElevenLabs / Fish Audio / CosyVoice / Edge-TTS / Kokoro ONNX / Piper / macOS `say` |
 | Forced alignment | faster-whisper |
 | Final compile | ffmpeg drawtext + concat + audio mux |
 | Upload | YouTube Data API v3 |

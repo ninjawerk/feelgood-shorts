@@ -177,7 +177,7 @@ export async function createWorkflow({
   const workflow = {
     id,
     createdAt: new Date().toISOString(),
-    status: 'scraping',
+    status: 'preparing',
     error: null,
     progress: null,
     clips: [],
@@ -236,7 +236,7 @@ async function prepareWorkflow(id) {
     return generateStoryAssets(id, dir);
   }
 
-  // Manual mode: clip pool was hand-picked at workflow creation, skip scraping.
+  // Manual mode: clip pool was hand-picked at workflow creation, skip sourcing.
   if (w.sourceMode === 'manual' && (w.candidates || []).length > 0) {
     return prepareFromManualPool(id, w, profile, dir);
   }
@@ -826,7 +826,7 @@ export async function applySoundEffects(id) {
 
 function generatedDefaults(workflow) {
   if (workflow.sourceMode === 'story') return storyDefaults(workflow);
-  return catCompilationDefaults(workflow);
+  return clipCompilationDefaults(workflow);
 }
 
 /**
@@ -887,47 +887,32 @@ function storyDefaults(workflow) {
     .join('\n')
     .trim();
 
-  // YouTube category. Shorts default = 15 (Pets & Animals, legacy from
-  // the cat-compilation era). Long-form history content fits 27 (Education)
+  // YouTube category. Shorts default = 15 (Pets & Animals). Long-form history content fits 27 (Education)
   // better — also boosts the algorithm's "informative" classification.
   const categoryId = isLong ? '27' : '15';
 
   return { title, description, tags, privacyStatus: 'private', firstComment, categoryId };
 }
 
-function catCompilationDefaults(workflow) {
+function clipCompilationDefaults(workflow) {
   const date = new Date(workflow.createdAt).toLocaleDateString('en-US', {
     month: 'short',
     day: 'numeric',
   });
-  const title = `🐱✨ Feel-Good Cats — ${date} 💕 #shorts`;
+  const title = `Feel-Good Clips — ${date} #shorts`;
   const credits = workflow.clips
     .map((c, i) => `${i + 1}. ${c.caption} — ${c.url}`)
     .join('\n');
-  const hashtags = [
-    '#shorts', '#cats', '#cat', '#catshorts', '#catsofyoutube', '#catlovers',
-    '#catvideos', '#catlife', '#funnycats', '#cutecats', '#kittens', '#kitten',
-    '#cuteanimals', '#animals', '#feelgood', '#wholesome', '#wholesomecats',
-    '#cute', '#funny', '#happiness', '#stressrelief', '#relaxing', '#mood',
-    '#dailycats', '#caturday',
-  ].join(' ');
+  const hashtags = ['#shorts', '#feelgood', '#wholesome', '#relaxing', '#mood'].join(' ');
   const description = [
-    '🐱✨ 5 wholesome cat moments to brighten your day 💕',
+    'A few wholesome moments to brighten your day.',
     '',
-    '🥹 Save this one for when you need a smile.',
-    '👍 Like + subscribe if you love cats!',
-    '',
-    '📌 Original posts (all credit to the creators):',
+    'Clip sources (all credit to the creators):',
     credits,
     '',
     hashtags,
   ].join('\n');
-  const tags = [
-    'shorts', 'cats', 'cat', 'catshorts', 'catsofyoutube', 'catlovers',
-    'catvideos', 'catlife', 'funnycats', 'cutecats', 'kittens', 'kitten',
-    'cuteanimals', 'animals', 'feelgood', 'wholesome', 'cute', 'funny',
-    'happiness', 'stressrelief', 'relaxing', 'caturday',
-  ];
+  const tags = ['shorts', 'feelgood', 'wholesome', 'relaxing'];
   return { title, description, tags, privacyStatus: 'private' };
 }
 
@@ -1682,7 +1667,7 @@ export async function retryWorkflow(id) {
     throw new Error(`Cannot retry workflow in ${w.status} state`);
   }
   await updateWorkflow(id, (w) => {
-    w.status = 'scraping';
+    w.status = 'preparing';
     w.error = null;
     w.clips = [];
     w.candidates = w.sourceMode === 'manual' ? w.candidates : [];
@@ -1745,7 +1730,7 @@ export async function regenerateStoryAssets(id) {
   const w = await getWorkflow(id);
   if (!w) throw new Error('not found');
   if (w.sourceMode !== 'story') throw new Error('not a story workflow');
-  if (w.status === 'scraping' || w.status === 'rendering') {
+  if (w.status === 'preparing' || w.status === 'rendering') {
     throw new Error(`workflow is currently ${w.status}; wait for it to finish`);
   }
   if (!w.storyScenes?.length) throw new Error('no scenes — generate script first');
@@ -1760,7 +1745,7 @@ export async function regenerateStoryAssets(id) {
 
   const wasDone = w.status === 'done';
   await updateWorkflow(id, (w) => {
-    w.status = 'scraping';
+    w.status = 'preparing';
     w.error = null;
     w.clips = [];
     w.soundEffectsApplied = false;
@@ -1803,7 +1788,7 @@ export async function startStoryGeneration(id) {
   if (!w.storyScenes?.length) throw new Error('no scenes — regenerate script first');
 
   await updateWorkflow(id, (w) => {
-    w.status = 'scraping';
+    w.status = 'preparing';
     w.error = null;
     return w;
   });
@@ -1905,11 +1890,11 @@ export async function regenerateStorySceneImage(id, sceneIndex) {
   }
 
   const priorStatus = w.status;
-  const isAlreadyBusy = priorStatus === 'scraping' || priorStatus === 'rendering';
+  const isAlreadyBusy = priorStatus === 'preparing' || priorStatus === 'rendering';
 
   if (!isAlreadyBusy) {
     await updateWorkflow(id, (w) => {
-      w.status = 'scraping';
+      w.status = 'preparing';
       w.error = null;
       return w;
     });
@@ -1967,7 +1952,7 @@ export async function rerenderStorySceneVideo(id, sceneIndex) {
   }
 
   const wasDone = w.status === 'done';
-  const isAlreadyBusy = w.status === 'scraping' || w.status === 'rendering';
+  const isAlreadyBusy = w.status === 'preparing' || w.status === 'rendering';
 
   if (!isAlreadyBusy) {
     await updateWorkflow(id, (w) => {
@@ -2077,7 +2062,7 @@ export async function animateStoryScene(id, sceneIndex) {
   }
 
   const wasDone = w.status === 'done';
-  const isAlreadyBusy = w.status === 'scraping' || w.status === 'rendering';
+  const isAlreadyBusy = w.status === 'preparing' || w.status === 'rendering';
 
   if (!isAlreadyBusy) {
     await updateWorkflow(id, (w) => {
@@ -2117,7 +2102,7 @@ export async function animateStoryScene(id, sceneIndex) {
 /**
  * Variants-mode batch: kick off after script-ready to generate N variants
  * for every scene + TTS in parallel. Status flow:
- *   script-ready → scraping → variants-ready
+ *   script-ready → preparing → variants-ready
  * Used by the overnight batch runner and the UI's "Run variants" button.
  */
 export async function startStoryVariantsMode(id, count = 5) {
@@ -2127,7 +2112,7 @@ export async function startStoryVariantsMode(id, count = 5) {
   if (!w.storyScenes?.length) throw new Error('no scenes — generate script first');
 
   await updateWorkflow(id, (w) => {
-    w.status = 'scraping';
+    w.status = 'preparing';
     w.error = null;
     return w;
   });
@@ -2171,10 +2156,10 @@ export async function generateStoryVariants(id, sceneIndex, count = 5) {
   const n = Math.max(1, Math.min(8, parseInt(count, 10) || 4));
 
   const priorStatus = w.status;
-  const isAlreadyBusy = priorStatus === 'scraping' || priorStatus === 'rendering';
+  const isAlreadyBusy = priorStatus === 'preparing' || priorStatus === 'rendering';
   if (!isAlreadyBusy) {
     await updateWorkflow(id, (w) => {
-      w.status = 'scraping';
+      w.status = 'preparing';
       w.error = null;
       return w;
     });
@@ -2290,7 +2275,7 @@ export async function upgradePicksToFullQuality(id) {
   const priorStatus = w.status;
 
   await updateWorkflow(id, (w) => {
-    w.status = 'scraping';
+    w.status = 'preparing';
     w.error = null;
     w.progress = { label: 'Upgrading picks to full quality…', percent: 1 };
     return w;
@@ -2489,7 +2474,7 @@ export async function purgeWorkflowMedia(id) {
 /**
  * On server boot, mark any workflows that were mid-prepare or mid-render as
  * failed. Async work doesn't survive a process restart, so without this they'd
- * stay stuck in 'scraping'/'rendering' indefinitely and the Retry button
+ * stay stuck in 'preparing'/'rendering' indefinitely and the Retry button
  * wouldn't show.
  */
 export async function recoverOrphanedWorkflows() {
@@ -2497,7 +2482,8 @@ export async function recoverOrphanedWorkflows() {
   let touched = 0;
   let cleared = 0;
   for (const w of all) {
-    if (w.status === 'scraping' || w.status === 'rendering') {
+    // 'scraping' is the old name of the 'preparing' status.
+    if (w.status === 'preparing' || w.status === 'scraping' || w.status === 'rendering') {
       await updateWorkflow(w.id, (wf) => {
         wf.status = 'failed';
         wf.error = `Interrupted (was ${w.status}). Click Retry to start over.`;

@@ -10,7 +10,7 @@ function bucketOf(w) {
 
 const STATUS_RANK = {
   failed: 0,
-  scraping: 1,
+  preparing: 1,
   'script-ready': 2,
   ready: 3,
   rendering: 4,
